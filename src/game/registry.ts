@@ -24,7 +24,7 @@ const v = (name: string, category: string, top: number, accel: number, grip: num
   ({ name, category, top, accel, grip, eye, paint, offroad });
 
 const table: Record<string, V> = {
-  c4s: v('Porsche 911 C4S Aerokit', 'Sports', 306, 9.6, 1.35, [0.37, 1.09, -0.12], null, 0.5),
+  c4s: v('Porsche 911 C4S Aerokit', 'Sports', 306, 9.6, 1.35, [0.37, 1.07, -0.18], null, 0.5),
   svj: v('Lamborghini Aventador SVJ', 'Supercar', 350, 11, 1.45, null, /CARROSSERIE/),
   centenario: v('Lamborghini Centenario', 'Hypercar', 350, 11, 1.45, [0.4, 0.93, -0.35], /Carbon_R|Body_Colour/),
   p1gtr: v('McLaren P1 GTR', 'Racing / GT', 350, 11.2, 1.6, null, /main_body/, 0.2),
@@ -39,7 +39,7 @@ const table: Record<string, V> = {
   demon: v('Dodge Challenger Demon', 'Muscle', 320, 11, 1.1, null, /pCube157SG$/),
   r34: v('Nissan Skyline R34 GT-R', 'JDM', 265, 8.6, 1.3, null, /^Material\.001$/, 0.45),
   c110: v('Nissan Skyline 2000 GT-R (C110)', 'Classic', 210, 6.4, 1.05, null, /^Paint$/),
-  stratos: v('Lancia Stratos HF Rally', 'Rally', 232, 8.6, 1.35, [0.3, 1.0, -0.2], /bodywork/, 0.85),
+  stratos: v('Lancia Stratos HF Rally', 'Rally', 232, 8.6, 1.35, [0.3, 1.04, -0.24], /bodywork/, 0.85),
   jeep: v('Willys Jeep', 'Off-road', 125, 5, 0.9, [0.33, 1.45, -0.75], /^body$/, 1),
   urus: v('Lamborghini Urus', 'Luxury SUV', 305, 9.4, 1.2, null, /^body$/, 0.75),
   concept: v('Khronos Car Concept', 'Concept', 330, 10.6, 1.45, [-0.4, 0.95, -0.2], /^Paint \d/),
@@ -54,16 +54,32 @@ export type CarMeta = {
   steer: number[] | null;
   axis: number[] | null;
   tris: number;
+  flipped?: boolean;
 };
 
+/** Vehicles verified to have both _lod1.glb and _lod2.glb in src/assets/vehicles/lod/. */
+export const VEHICLES_WITH_LOD = new Set(['c110', 'c4s', 'c7', 'gt500', 'm3', 'r34', 'svj', 'urus']);
+
+export function hasVehicleLod(id: string): boolean {
+  return VEHICLES_WITH_LOD.has(id);
+}
+
 export function carMeta(id: string): CarMeta {
-  const m = (meta as unknown as Record<string, CarMeta>)[id];
+  const raw = (meta as unknown as Record<string, CarMeta>)[id] ?? (meta as unknown as Record<string, CarMeta>).c4s;
+  const clone: CarMeta = {
+    dims: [...raw.dims],
+    wheels: raw.wheels.map((w) => ({ n: w.n, c: [...w.c], r: w.r })),
+    steer: raw.steer ? [...raw.steer] : null,
+    axis: raw.axis ? [...raw.axis] : null,
+    tris: raw.tris,
+    flipped: raw.flipped,
+  };
   // The Senna source file ships without wheels: positions measured from its arches, meshes donated by the P1 GTR.
-  if (id === 'senna' && !m.wheels.length) {
+  if (id === 'senna' && !clone.wheels.length) {
     const w = (n: string, x: number, z: number) => ({ n, c: [x, 0.335, z], r: 0.335 });
-    return { ...m, wheels: [w('FL', 0.85, 1.21), w('FR', -0.85, 1.21), w('RL', 0.85, -1.61), w('RR', -0.85, -1.61)] };
+    clone.wheels = [w('FL', 0.85, 1.21), w('FR', -0.85, 1.21), w('RL', 0.85, -1.61), w('RR', -0.85, -1.61)];
   }
-  return m;
+  return clone;
 }
 
 export const DONOR_WHEELS: Record<string, string> = { senna: 'p1gtr' };

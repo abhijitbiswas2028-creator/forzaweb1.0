@@ -12,10 +12,13 @@ interface CacheEntry {
   refs: number;
   lastUsed: number;
   isCar: boolean;
+  gen: number;
 }
 
 const cache = new Map<string, CacheEntry>();
+const texCache = new Map<string, Promise<THREE.Texture>>();
 const failedSet = new Set<string>();
+let cacheGeneration = 0;
 export const failedAssets: string[] = [];
 export const assetLoadTimes = new Map<string, number>();
 
@@ -28,6 +31,7 @@ function syncFailed() {
  * Ref-counted GLB loader.
  * - Never poisons the cache on transient failures (allows retry on subsequent requests).
  * - Tracks ref counts so eviction NEVER disposes geometry/textures still mounted in the scene.
+ * - Uses a cache generation counter so in-flight loads completing after teardown are cleanly disposed.
  */
 export function loadModel(path: string): Promise<THREE.Group | null> {
   const existing = cache.get(path);
@@ -37,15 +41,21 @@ export function loadModel(path: string): Promise<THREE.Group | null> {
   }
   const url = assetUrl(path);
   const t0 = performance.now();
+  const gen = cacheGeneration;
   const entry: CacheEntry = {
     promise: Promise.resolve(null),
     group: null,
     refs: 0,
     lastUsed: t0,
     isCar: path.startsWith('vehicles/') && !path.includes('/lod/'),
+    gen,
   };
   entry.promise = (url ? loader.loadAsync(url).then((g) => g.scene) : Promise.reject(new Error(`Missing asset URL: ${path}`)))
     .then((scene) => {
+      if (entry.gen !== cacheGeneration || cache.get(path) !== entry) {
+        disposeObject(scene, true);
+        return null;
+      }
       entry.group = scene;
       failedSet.delete(path);
       syncFailed();
@@ -53,14 +63,24 @@ export function loadModel(path: string): Promise<THREE.Group | null> {
       return scene;
     })
     .catch((e) => {
-      console.error(`[assets] failed to load ${path}:`, e);
-      failedSet.add(path);
-      syncFailed();
-      cache.delete(path); // allow future retries instead of permanently caching null
+      if (entry.gen === cacheGeneration) {
+        console.error(`[assets] failed to load ${path}:`, e);
+        failedSet.add(path);
+        syncFailed();
+        if (cache.get(path) === entry) cache.delete(path);
+      }
       return null;
     });
   cache.set(path, entry);
   return entry.promise;
+}
+
+/** Atomically loads and retains a model so concurrent eviction cannot race between await and retain. */
+export async function loadAndRetainModel(path: string): Promise<THREE.Group | null> {
+  const scene = await loadModel(path);
+  if (!scene) return null;
+  retainModel(path);
+  return scene;
 }
 
 export function retainModel(path: string) {
@@ -87,13 +107,15 @@ export function disposeObject(root: THREE.Object3D, textures = true) {
   root.traverse((o) => {
     const m = o as THREE.Mesh;
     if (!m.isMesh) return;
-    if (!disposedGeos.has(m.geometry)) {
+    if (m.geometry && !disposedGeos.has(m.geometry)) {
       disposedGeos.add(m.geometry);
       m.geometry.dispose();
     }
-    const list = Array.isArray(m.material) ? m.material : [m.material];
+    const rawMat = m.material;
+    if (!rawMat) return;
+    const list = Array.isArray(rawMat) ? rawMat : [rawMat];
     for (const mat of list) {
-      if (disposedMats.has(mat)) continue;
+      if (!mat || disposedMats.has(mat)) continue;
       disposedMats.add(mat);
       if (textures) {
         for (const val of Object.values(mat)) {
@@ -101,6 +123,16 @@ export function disposeObject(root: THREE.Object3D, textures = true) {
           if (tex?.isTexture && !disposedTex.has(tex)) {
             disposedTex.add(tex);
             tex.dispose();
+          }
+        }
+        const shader = mat as THREE.ShaderMaterial;
+        if (shader.uniforms) {
+          for (const u of Object.values(shader.uniforms)) {
+            const tex = u?.value as THREE.Texture | null | undefined;
+            if (tex?.isTexture && !disposedTex.has(tex)) {
+              disposedTex.add(tex);
+              tex.dispose();
+            }
           }
         }
       }
@@ -122,15 +154,23 @@ export function evictOldCars(current: string, keep = 6) {
 }
 
 export function disposeAllCachedAssets() {
+  cacheGeneration++;
   for (const [, entry] of cache) {
     if (entry.group) disposeObject(entry.group, true);
   }
   cache.clear();
+  for (const [, p] of texCache) {
+    void p.then((t) => t.dispose());
+  }
+  texCache.clear();
+  assetLoadTimes.clear();
   failedSet.clear();
   syncFailed();
 }
 
 export function loadTexture(path: string): Promise<THREE.Texture> {
+  const cached = texCache.get(path);
+  if (cached) return cached;
   const url = assetUrl(path);
   if (!url) {
     failedSet.add(path);
@@ -139,12 +179,28 @@ export function loadTexture(path: string): Promise<THREE.Texture> {
     t.needsUpdate = true;
     return Promise.resolve(t);
   }
-  return new THREE.TextureLoader().loadAsync(url).catch((e) => {
-    console.error(`[assets] texture ${path}:`, e);
-    failedSet.add(path);
-    syncFailed();
-    const t = new THREE.DataTexture(new Uint8Array([110, 110, 110, 255]), 1, 1);
-    t.needsUpdate = true;
-    return t;
-  });
+  const gen = cacheGeneration;
+  const p = new THREE.TextureLoader().loadAsync(url)
+    .then((tex) => {
+      if (gen !== cacheGeneration) {
+        tex.dispose();
+        return tex;
+      }
+      failedSet.delete(path);
+      syncFailed();
+      return tex;
+    })
+    .catch((e) => {
+      if (gen === cacheGeneration) {
+        console.error(`[assets] texture ${path}:`, e);
+        failedSet.add(path);
+        syncFailed();
+        texCache.delete(path);
+      }
+      const t = new THREE.DataTexture(new Uint8Array([110, 110, 110, 255]), 1, 1);
+      t.needsUpdate = true;
+      return t;
+    });
+  texCache.set(path, p);
+  return p;
 }

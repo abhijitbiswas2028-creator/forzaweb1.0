@@ -8,12 +8,21 @@ import type {
   UpgradeLevels,
 } from './types';
 
-const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_GARAGE_PROPS = new Set(['cone', 'tyres', 'jersey', 'guard', 'flag', 'barrel', 'billboard', 'hydrant', 'closed', 'stand', 'lamp', 'sign', 'rowboat']);
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const isSafeKey = (k: string) => k.length > 0 && k.length <= 64 && !UNSAFE_KEYS.has(k);
 const safeHex = (v: unknown) => (typeof v === 'string' && HEX_COLOR_RE.test(v) ? v : null);
-const safeWsUrl = (v: unknown, fallback: string) =>
-  typeof v === 'string' && /^wss?:\/\/[^\s"'<>]{3,160}$/i.test(v) ? v : fallback;
+const safeWsUrl = (v: unknown, fallback: string) => {
+  if (typeof v !== 'string') return fallback;
+  try {
+    const u = new URL(v);
+    return (u.protocol === 'ws:' || u.protocol === 'wss:') && u.hostname ? v.slice(0, 180) : fallback;
+  } catch {
+    return fallback;
+  }
+};
 
 export const DEFAULT_UPGRADES = (): UpgradeLevels => ({
   engine: 0,
@@ -89,8 +98,8 @@ export const DEFAULT_PROPERTY_LAYOUT = (): PropertyLayout => ({
   ],
 });
 
-/** Starter vehicles immediately owned so the player has rich variety from minute one. */
-export const STARTER_CARS = ['svj', 'c4s', 'gtr', 'r34', 'm3', 'stratos', 'jeep', 'gt500', 'c110'];
+/** Starter vehicles immediately owned (excludes Barn Find classics gt500 & c110 so discovery rewards real restorations!). */
+export const STARTER_CARS = ['svj', 'c4s', 'gtr', 'r34', 'm3', 'stratos', 'jeep'];
 
 export function createDefaultSave(): SaveDataV2 {
   return {
@@ -246,19 +255,19 @@ export function migrateAndValidateSave(raw: unknown): SaveDataV2 {
 
   if (r.custom && typeof r.custom === 'object') {
     for (const [id, c] of Object.entries(r.custom as Record<string, unknown>)) {
-      if (UNSAFE_KEYS.has(id)) continue;
+      if (!isSafeKey(id)) continue;
       d.custom[id] = sanitizeCustom(c);
     }
   }
 
   if (r.eventRecords && typeof r.eventRecords === 'object') {
     for (const [id, rec] of Object.entries(r.eventRecords as Record<string, unknown>)) {
-      if (!rec || typeof rec !== 'object') continue;
+      if (!isSafeKey(id) || !rec || typeof rec !== 'object') continue;
       const e = rec as Record<string, unknown>;
       d.eventRecords[id] = {
-        bestTime: typeof e.bestTime === 'number' && Number.isFinite(e.bestTime) ? e.bestTime : null,
-        bestScore: typeof e.bestScore === 'number' && Number.isFinite(e.bestScore) ? e.bestScore : null,
-        bestFinish: typeof e.bestFinish === 'number' && Number.isFinite(e.bestFinish) ? e.bestFinish : null,
+        bestTime: typeof e.bestTime === 'number' && Number.isFinite(e.bestTime) && e.bestTime >= 0 ? e.bestTime : null,
+        bestScore: typeof e.bestScore === 'number' && Number.isFinite(e.bestScore) && e.bestScore >= 0 ? e.bestScore : null,
+        bestFinish: typeof e.bestFinish === 'number' && Number.isFinite(e.bestFinish) && e.bestFinish >= 1 ? Math.round(e.bestFinish) : null,
         wins: Math.round(num(e.wins, 0, 99999, 0)),
         attempts: Math.round(num(e.attempts, 0, 99999, 0)),
       };
@@ -267,34 +276,40 @@ export function migrateAndValidateSave(raw: unknown): SaveDataV2 {
 
   if (r.ghosts && typeof r.ghosts === 'object') {
     for (const [id, list] of Object.entries(r.ghosts as Record<string, unknown>)) {
-      if (!Array.isArray(list)) continue;
+      if (!isSafeKey(id) || !Array.isArray(list)) continue;
       d.ghosts[id] = list
-        .filter((s): s is Record<string, number> => !!s && typeof s === 'object' && Number.isFinite((s as Record<string, number>).t))
+        .filter((s): s is Record<string, number> => {
+          if (!s || typeof s !== 'object') return false;
+          const o = s as Record<string, unknown>;
+          return [o.t, o.x, o.y, o.z, o.ry].every((n) => typeof n === 'number' && Number.isFinite(n));
+        })
         .slice(0, 2400)
-        .map((s) => ({ t: s.t, x: s.x || 0, y: s.y || 0, z: s.z || 0, ry: s.ry || 0 }));
+        .map((s) => ({ t: s.t, x: s.x, y: s.y, z: s.z, ry: s.ry }));
     }
   }
 
-  d.discoveredRoads = arrStr(r.discoveredRoads, []);
-  d.discoveredLandmarks = arrStr(r.discoveredLandmarks, []);
-  d.discoveredBarnFinds = arrStr(r.discoveredBarnFinds, []);
-  d.achievements = arrStr(r.achievements, []);
+  d.discoveredRoads = arrStr(r.discoveredRoads, []).slice(0, 200);
+  d.discoveredLandmarks = arrStr(r.discoveredLandmarks, []).slice(0, 100);
+  d.discoveredBarnFinds = arrStr(r.discoveredBarnFinds, []).slice(0, 50);
+  d.achievements = arrStr(r.achievements, []).slice(0, 100);
 
   for (const mapKey of ['speedTraps', 'driftZones', 'dangerSigns'] as const) {
     const src = r[mapKey];
     if (src && typeof src === 'object') {
       for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-        if (typeof v === 'number' && Number.isFinite(v)) d[mapKey][k] = v;
+        if (!isSafeKey(k)) continue;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) d[mapKey][k] = v;
       }
     }
   }
 
-  const props = arrStr(r.ownedProperties, d.ownedProperties);
+  const props = arrStr(r.ownedProperties, d.ownedProperties).slice(0, 20);
   d.ownedProperties = props.length ? [...new Set(['festival_loft', ...props])] : d.ownedProperties;
-  d.activeProperty = str(r.activeProperty, d.ownedProperties[0]);
+  const wantActive = str(r.activeProperty, d.ownedProperties[0]);
+  d.activeProperty = d.ownedProperties.includes(wantActive) ? wantActive : d.ownedProperties[0];
   if (r.propertyLayouts && typeof r.propertyLayouts === 'object') {
     for (const [pid, layout] of Object.entries(r.propertyLayouts as Record<string, unknown>)) {
-      if (!layout || typeof layout !== 'object') continue;
+      if (!isSafeKey(pid) || !layout || typeof layout !== 'object') continue;
       const l = layout as Record<string, unknown>;
       d.propertyLayouts[pid] = {
         lighting: ['showroom', 'sunset', 'neon', 'daylight'].includes(String(l.lighting))
@@ -306,11 +321,13 @@ export function migrateAndValidateSave(raw: unknown): SaveDataV2 {
         showcaseCars: arrStr(l.showcaseCars, ['svj', 'r34', 'c4s']).slice(0, 6),
         props: Array.isArray(l.props)
           ? l.props
-              .filter((p): p is Record<string, unknown> => !!p && typeof p === 'object' && typeof (p as Record<string, unknown>).assetId === 'string')
+              .filter((p): p is Record<string, unknown> =>
+                !!p && typeof p === 'object' && typeof (p as Record<string, unknown>).assetId === 'string' && ALLOWED_GARAGE_PROPS.has(String((p as Record<string, unknown>).assetId))
+              )
               .slice(0, 60)
               .map((p, i) => ({
-                id: str(p.id, `p${i}`),
-                assetId: str(p.assetId, 'cone'),
+                id: str(p.id, `p${i}`).slice(0, 32),
+                assetId: String(p.assetId),
                 x: num(p.x, -25, 25, 0),
                 z: num(p.z, -25, 25, 0),
                 ry: num(p.ry, -Math.PI * 2, Math.PI * 2, 0),
@@ -448,22 +465,34 @@ function idbGet(db: IDBDatabase, key: string): Promise<unknown> {
   });
 }
 
-function idbPut(db: IDBDatabase, key: string, value: unknown): Promise<boolean> {
+function idbAtomicSwapSave(db: IDBDatabase, clean: SaveDataV2): Promise<boolean> {
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(value, key);
+      const store = tx.objectStore(STORE);
+      const getReq = store.get(PRIMARY_KEY);
+      getReq.onsuccess = () => {
+        if (getReq.result && typeof getReq.result === 'object') {
+          store.put(getReq.result, BACKUP_KEY);
+        }
+        store.put(clean, PRIMARY_KEY);
+      };
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
   });
 }
 
+const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
 export class SaveManager {
   private db: IDBDatabase | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private dirty = false;
   private latest: SaveDataV2 = createDefaultSave();
 
   async load(): Promise<SaveDataV2> {
@@ -471,18 +500,26 @@ export class SaveManager {
     let loaded: unknown = null;
 
     if (this.db) {
-      loaded = await idbGet(this.db, PRIMARY_KEY);
-      if (!loaded) {
-        // Attempt backup recovery if primary is missing/corrupted.
-        loaded = await idbGet(this.db, BACKUP_KEY);
+      this.db.onversionchange = () => {
+        this.db?.close();
+        this.db = null;
+      };
+      const primary = await idbGet(this.db, PRIMARY_KEY);
+      if (isPlainObj(primary)) loaded = primary;
+      else {
+        const backup = await idbGet(this.db, BACKUP_KEY);
+        if (isPlainObj(backup)) loaded = backup;
       }
     }
 
-    // Legacy v1 localStorage migration.
+    // Legacy v1 localStorage migration or full fallback when IndexedDB is unavailable.
     if (!loaded && typeof localStorage !== 'undefined') {
       try {
         const legacy = localStorage.getItem(LEGACY_LS_KEY);
-        if (legacy) loaded = JSON.parse(legacy);
+        if (legacy) {
+          const parsed: unknown = JSON.parse(legacy);
+          if (isPlainObj(parsed)) loaded = parsed;
+        }
       } catch {
         // Corrupted legacy JSON ignored safely.
       }
@@ -497,6 +534,7 @@ export class SaveManager {
 
   scheduleSave(data: SaveDataV2, delayMs = 350) {
     this.latest = data;
+    this.dirty = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -506,23 +544,19 @@ export class SaveManager {
 
   async flush(data: SaveDataV2): Promise<void> {
     this.latest = data;
+    this.dirty = false;
     const clean = migrateAndValidateSave(data);
+    let savedToDb = false;
     if (this.db) {
-      const prev = await idbGet(this.db, PRIMARY_KEY);
-      if (prev) await idbPut(this.db, BACKUP_KEY, prev);
-      await idbPut(this.db, PRIMARY_KEY, clean);
+      savedToDb = await idbAtomicSwapSave(this.db, clean);
     }
-    // Mirror lightweight backup flag to localStorage when available.
     if (typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem(LEGACY_LS_KEY, JSON.stringify({
-          car: clean.car,
-          bestLap: clean.bestLap,
-          bestDrift: clean.bestDrift,
-          muted: clean.audio.muted,
-          traffic: clean.traffic,
-          quality: clean.quality,
-        }));
+        // Mirror FULL save if IndexedDB isn't available so zero progress is lost on reload; lightweight mirror otherwise.
+        const payload = savedToDb
+          ? { car: clean.car, bestLap: clean.bestLap, bestDrift: clean.bestDrift, muted: clean.audio.muted, traffic: clean.traffic, quality: clean.quality }
+          : clean;
+        localStorage.setItem(LEGACY_LS_KEY, JSON.stringify(payload));
       } catch {
         // Private browsing or quota full.
       }
@@ -534,11 +568,13 @@ export class SaveManager {
   }
 
   importJson(json: string): SaveDataV2 {
-    if (typeof json !== 'string' || json.length > MAX_IMPORT_BYTES) {
+    if (typeof json !== 'string') throw new Error('Save JSON must be a string.');
+    const byteLen = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(json).length : json.length;
+    if (byteLen > MAX_IMPORT_BYTES) {
       throw new Error('Save JSON exceeds maximum allowed size (2 MB).');
     }
     const parsed: unknown = JSON.parse(json);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!isPlainObj(parsed)) {
       throw new Error('Save JSON must be an object.');
     }
     return migrateAndValidateSave(parsed);
@@ -548,6 +584,9 @@ export class SaveManager {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.dirty) {
+      void this.flush(this.latest);
     }
     this.db?.close();
     this.db = null;

@@ -36,7 +36,7 @@ export function MainMenu({ game, status, save, onNav, onCredits }: MainMenuProps
   ];
 
   return (
-    <div className="pointer-events-none fixed inset-0 flex flex-col justify-between p-6">
+    <div className="pointer-events-none fixed inset-0 flex flex-col justify-between overflow-y-auto p-6">
       <div className="pointer-events-auto flex flex-wrap items-start justify-between gap-4">
         <div>
           <Logo big />

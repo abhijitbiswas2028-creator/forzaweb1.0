@@ -1,4 +1,5 @@
 import { ACHIEVEMENTS, CAMPAIGN_TIERS, getTierForXp } from '../game/progression';
+import { VEHICLES } from '../game/registry';
 import { WORLD_ACTIVITIES } from '../game/roadGraph';
 import type { SaveDataV2, ScreenMode } from '../game/types';
 import { btn, fmtCr, panel } from './styles';
@@ -48,7 +49,7 @@ export function CampaignUI({ save, onNav, totalRoads }: CampaignUIProps) {
       {/* Collection Journal stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         {[
-          ['Vehicles Owned', `${save.ownedCars.length} / 19`],
+          ['Vehicles Owned', `${save.ownedCars.length} / ${VEHICLES.length}`],
           ['Roads Discovered', `${save.discoveredRoads.length} / ${totalRoads}`],
           ['Landmarks', `${save.discoveredLandmarks.length} / ${WORLD_ACTIVITIES.filter((a) => a.kind === 'landmark').length}`],
           ['Barn Finds', `${save.discoveredBarnFinds.length} / ${WORLD_ACTIVITIES.filter((a) => a.kind === 'barn_find').length}`],

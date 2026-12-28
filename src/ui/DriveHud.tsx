@@ -28,7 +28,10 @@ const fmtClock = (h: number) => {
 export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHudProps) {
   const r = hud.race;
   const hold = (k: keyof Game['touch']) => ({
-    onPointerDown: () => { game.touch[k] = true; },
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      game.touch[k] = true;
+    },
     onPointerUp: () => { game.touch[k] = false; },
     onPointerLeave: () => { game.touch[k] = false; },
     onPointerCancel: () => { game.touch[k] = false; },
@@ -58,7 +61,7 @@ export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHud
             <div className="text-[10px] text-zinc-400">CHECKPOINT</div>
             <div className="text-2xl font-black">{Math.min(r.checkpoint, r.totalCheckpoints)}<span className="text-xs text-zinc-400">/{r.totalCheckpoints}</span></div>
           </div>
-          {r.lastSectorTime !== null && (
+          {r.sector > 1 && r.lastSectorTime !== null && (
             <div className="max-md:hidden">
               <div className="text-[10px] text-zinc-400">SECTOR {r.sector - 1}</div>
               <div className="text-lg font-bold tabular-nums text-cyan-300">{fmtTime(r.lastSectorTime)}</div>
@@ -85,7 +88,7 @@ export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHud
 
       {r.state === 'countdown' && r.discipline !== 'drag' && (
         <div className="absolute inset-x-0 top-1/4 text-center text-8xl font-black italic text-amber-300 drop-shadow-lg">
-          {Math.max(1, Math.ceil(r.count))}
+          {r.count <= 0 ? 'GO!' : Math.max(1, Math.ceil(r.count))}
         </div>
       )}
 
@@ -115,7 +118,7 @@ export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHud
 
       {/* Toast messages & proximity prompts */}
       {hud.message && (
-        <div className="absolute inset-x-0 top-24 text-center text-lg font-black italic drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]">
+        <div role="status" aria-live="polite" className="absolute inset-x-0 top-24 text-center text-lg font-black italic drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]">
           {hud.message}
         </div>
       )}
@@ -163,7 +166,7 @@ export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHud
         </div>
         <div className="mt-2 h-2 overflow-hidden rounded bg-white/10">
           <div
-            className={`h-full transition-all duration-75 ${hud.rpm > hud.redline * 0.9 ? 'bg-red-500' : save.accessibility.colorSafe ? 'bg-sky-400' : 'bg-pink-500'}`}
+            className={`h-full transition-all duration-75 ${hud.rpm > hud.redline * 0.9 ? (save.accessibility.colorSafe ? 'bg-amber-300' : 'bg-red-500') : save.accessibility.colorSafe ? 'bg-sky-400' : 'bg-pink-500'}`}
             style={{ width: `${Math.min(100, (hud.rpm / Math.max(1000, hud.redline)) * 100)}%` }}
           />
         </div>
@@ -199,7 +202,7 @@ export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHud
 
       {/* Post-race results modal */}
       {result && (
-        <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-black/75 p-4">
+        <div role="dialog" aria-modal="true" aria-label="Race Results" className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-black/75 p-4">
           <div className={`${panel} w-full max-w-lg space-y-4 p-6`}>
             <div className="flex items-start justify-between">
               <div>
@@ -245,21 +248,21 @@ export function DriveHud({ game, hud, save, result, onNav, onCredits }: DriveHud
 
       {/* Pause menu */}
       {hud.paused && !result && (
-        <div className="pointer-events-auto fixed inset-0 z-20 flex items-center justify-center bg-black/65 p-4">
+        <div role="dialog" aria-modal="true" aria-label="Paused" className="pointer-events-auto fixed inset-0 z-20 flex items-center justify-center bg-black/65 p-4">
           <div className={`${panel} w-full max-w-md space-y-4 p-6`}>
             <h2 className="text-2xl font-black italic">PAUSED</h2>
             <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-zinc-300">
               {[
-                ['W A S D / Arrows', 'Drive'],
-                ['Space', 'Handbrake / Drift'],
-                ['Q / E', 'Shift Down / Up (Manual)'],
-                ['C', 'Cycle 6 Cameras'],
+                [`${save.keys.throttle}/${save.keys.left}/${save.keys.brake}/${save.keys.right} · Arrows`, 'Drive / Gamepad'],
+                [save.keys.handbrake, 'Handbrake / Drift'],
+                [`${save.keys.shiftDown} / ${save.keys.shiftUp}`, 'Shift Down / Up (Manual)'],
+                [save.keys.camera, 'Cycle 6 Cameras'],
                 ['B', 'Look Back'],
-                ['L / Z / X', 'Lights / Indicators'],
-                ['M', 'Interactive World Map'],
-                ['R / T', 'Repair / Return to Road'],
+                [`${save.keys.lights} / ${save.keys.indLeft} / ${save.keys.indRight}`, 'Lights / Indicators'],
+                [save.keys.map, 'Interactive World Map'],
+                [`${save.keys.repair} / ${save.keys.reset}`, 'Repair / Return to Road'],
                 ['F3', 'Dev Diagnostics Overlay'],
-                ['Esc / P', 'Pause'],
+                [`${save.keys.pause} / P`, 'Pause'],
               ].map(([k, d]) => (
                 <div key={k} className="contents">
                   <kbd className="text-amber-300">{k}</kbd>

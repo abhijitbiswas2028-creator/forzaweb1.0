@@ -51,7 +51,10 @@ export class OpenWorld {
   private ownedGeos: THREE.BufferGeometry[] = [];
   private ownedMats: THREE.Material[] = [];
   private ownedTex: THREE.Texture[] = [];
+  private instancedMeshes: THREE.InstancedMesh[] = [];
   private beaconMeshes: { mesh: THREE.Mesh; baseY: number; phase: number }[] = [];
+  private animTime = 0;
+  private lastSeason: SeasonType | null = null;
   private gpsLine: THREE.Line | null = null;
   private activeChunkCount = 0;
   private instanceTotal = 0;
@@ -107,8 +110,8 @@ export class OpenWorld {
     return g;
   }
 
-  async build(onStep: (label: string) => void, vegetationScale = 1.0) {
-    await this.buildTerrainAndRoads(onStep);
+  async build(onStep: (label: string) => void, vegetationScale = 1.0, anisotropy = 8) {
+    await this.buildTerrainAndRoads(onStep, anisotropy);
     this.buildJapaneseLandmarks();
     this.buildActivityBeacons();
 
@@ -135,24 +138,26 @@ export class OpenWorld {
     );
 
     this.populate(sizes, vegetationScale);
-    this.instantiate(templates);
+    this.instantiate(templates, anisotropy);
   }
 
-  private async buildTerrainAndRoads(onStep: (label: string) => void) {
+  private async buildTerrainAndRoads(onStep: (label: string) => void, anisotropy = 8) {
     const [asphalt, asphaltN, grass] = await Promise.all(
       ['asphalt', 'asphalt_n', 'grass'].map(async (n) => {
         const t = await loadTexture(`textures/${n}.jpg`);
         t.wrapS = t.wrapT = THREE.RepeatWrapping;
-        t.anisotropy = 8;
-        t.colorSpace = n === 'asphalt_n' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
-        t.needsUpdate = true;
-        this.ownedTex.push(t);
+        const wantCs = n === 'asphalt_n' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+        if (t.colorSpace !== wantCs || t.anisotropy !== anisotropy) {
+          t.colorSpace = wantCs;
+          t.anisotropy = anisotropy;
+          t.needsUpdate = true;
+        }
         onStep(n);
         return t;
       })
     );
 
-    // Terrain mesh sculpted from RoadGraph heightfield with district/altitude splatting.
+    // Terrain mesh sculpted directly from RoadGraph heightfield (no -0.06 drop so off-road tires & skids sit flush!).
     const geo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, TERRAIN_SEG, TERRAIN_SEG).rotateX(-Math.PI / 2);
     const pos = geo.attributes.position as THREE.BufferAttribute;
     const col = new Float32Array(pos.count * 3);
@@ -161,7 +166,7 @@ export class OpenWorld {
       const x = pos.getX(i);
       const z = pos.getZ(i);
       const h = this.graph.terrainHeightRaw(x, z);
-      pos.setY(i, h - 0.06);
+      pos.setY(i, h);
       const d = this.graph.districtAt(x, z);
       if (h < WATER_LEVEL + 0.9 && Math.hypot(x - LAKE.x, z - LAKE.z) < LAKE.r + 50) c.set('#b8a47c');
       else if (d === 'metro' && h < 4) c.set('#7a7d84');
@@ -202,9 +207,9 @@ export class OpenWorld {
       polygonOffset: true,
       polygonOffsetFactor: -1,
     });
-    const lineWhite = new THREE.MeshStandardMaterial({ color: '#eef2f7', roughness: 0.55 });
-    const lineAmber = new THREE.MeshStandardMaterial({ color: '#f5b82e', roughness: 0.55 });
-    const kerbMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.72 });
+    const lineWhite = new THREE.MeshStandardMaterial({ color: '#eef2f7', roughness: 0.55, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    const lineAmber = new THREE.MeshStandardMaterial({ color: '#f5b82e', roughness: 0.55, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    const kerbMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.72, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
     const bridgeMat = new THREE.MeshStandardMaterial({ color: '#64748b', roughness: 0.65, metalness: 0.25 });
     this.asphaltMat = asphaltMat;
     this.ownedMats.push(asphaltMat, gravelMat, lineWhite, lineAmber, kerbMat, bridgeMat);
@@ -242,23 +247,27 @@ export class OpenWorld {
           const bx = p0.x + r0.x * offB, bz = p0.z + r0.z * offB;
           const cx = p1.x + r1.x * offA, cz = p1.z + r1.z * offA;
           const dx = p1.x + r1.x * offB, dz = p1.z + r1.z * offB;
+          // CCW winding from above (+Y): (a, c, b) and (c, d, b) so (c-a)x(b-a) points strictly +Y!
+          // (Previous (a, b, c) wound downward -Y and caused FrontSide back-face culling of EVERY road!)
           arrP.push(
-            ax, y0 + dy, az, bx, y0 + dy, bz, cx, y1 + dy, cz,
-            cx, y1 + dy, cz, bx, y0 + dy, bz, dx, y1 + dy, dz
+            ax, y0 + dy, az, cx, y1 + dy, cz, bx, y0 + dy, bz,
+            cx, y1 + dy, cz, dx, y1 + dy, dz, bx, y0 + dy, bz
           );
           arrN.push(
-            n0.x, n0.y, n0.z, n0.x, n0.y, n0.z, n1.x, n1.y, n1.z,
-            n1.x, n1.y, n1.z, n0.x, n0.y, n0.z, n1.x, n1.y, n1.z
+            n0.x, n0.y, n0.z, n1.x, n1.y, n1.z, n0.x, n0.y, n0.z,
+            n1.x, n1.y, n1.z, n1.x, n1.y, n1.z, n0.x, n0.y, n0.z
           );
           if (arrU) {
-            arrU.push(offA / 7, v0, offB / 7, v0, offA / 7, v1, offA / 7, v1, offB / 7, v0, offB / 7, v1);
+            arrU.push(offA / 7, v0, offA / 7, v1, offB / 7, v0, offA / 7, v1, offB / 7, v1, offB / 7, v0);
           }
         };
 
         pushQuad(P, Nn, U, -hw, hw, 0);
 
         if (seg.surface === 'asphalt') {
-          if (i % 4 < 2) pushQuad(lpP, lpN, null, -0.13, 0.13, 0.025);
+          // Real-world Japan road markings: solid yellow center line on winding Touge passes (no overtaking!),
+          // dashed white/amber dividers on highways/avenues.
+          if (seg.roadType === 'touge' || i % 4 < 2) pushQuad(lpP, lpN, null, -0.13, 0.13, 0.025);
           pushQuad(epP, epN, null, -hw + 0.35, -hw + 0.62, 0.025);
           pushQuad(epP, epN, null, hw - 0.62, hw - 0.35, 0.025);
           if (Math.abs(seg.curvatures[i]) > 0.014) {
@@ -270,7 +279,6 @@ export class OpenWorld {
         }
       }
 
-      const mid = seg.samples[Math.floor(seg.samples.length / 2)];
       const addMesh = (posArr: number[], normArr: number[], mat: THREE.Material, uvArr?: number[], colArr?: number[]) => {
         if (!posArr.length) return;
         const g = new THREE.BufferGeometry();
@@ -289,30 +297,38 @@ export class OpenWorld {
       addMesh(epP, epN, lineWhite);
       addMesh(kP, kN, kerbMat, undefined, kC);
 
-      // Bridge side decks & pillars for the Akagi Cross-Bay Express Bridge! (Reuses shared geometries!)
+      // Bridge side decks & pillars per chunk with real slope pitch & trimmed junction ends!
       if (seg.roadType === 'bridge') {
-        const chunk = this.getChunk(mid.x, mid.z);
-        const railGeo = new THREE.BoxGeometry(0.45, 1.05, seg.sampleLen * 6.1);
+        const railGeo = new THREE.BoxGeometry(0.45, 1.05, 1);
         const pillarGeo = new THREE.BoxGeometry(2.2, 16, 2.2);
         this.ownedGeos.push(railGeo, pillarGeo);
-        for (let i = 0; i < seg.samples.length; i += 6) {
-          const p = seg.samples[i];
+        for (let i = 3; i < seg.samples.length - 6; i += 6) {
+          const iEnd = Math.min(seg.samples.length - 2, i + 6);
+          const p0 = seg.samples[i];
+          const p1 = seg.samples[iEnd];
+          const spanLen = Math.max(2, p0.distanceTo(p1));
+          const midPt = p0.clone().lerp(p1, 0.5);
+          const spanDir = p1.clone().sub(p0).normalize();
+          const ry = Math.atan2(spanDir.x, spanDir.z);
+          const pitch = -Math.asin(THREE.MathUtils.clamp(spanDir.y, -0.5, 0.5));
           const r = seg.rights[i];
-          const ry = Math.atan2(seg.tangents[i].x, seg.tangents[i].z);
+          const chunk = this.getChunk(midPt.x, midPt.z);
           for (const side of [-1, 1]) {
             const rail = new THREE.Mesh(railGeo, bridgeMat);
-            rail.position.set(p.x + r.x * side * (hw + 0.35), p.y + 0.55, p.z + r.z * side * (hw + 0.35));
-            rail.rotation.y = ry;
+            rail.scale.z = spanLen * 1.02;
+            rail.position.set(midPt.x + r.x * side * (hw + 0.35), midPt.y + 0.55, midPt.z + r.z * side * (hw + 0.35));
+            rail.rotation.order = 'YXZ';
+            rail.rotation.set(pitch, ry, 0);
             chunk.add(rail);
             this.addCollider({
               id: `br_${seg.id}_${i}_${side}`,
-              x: rail.position.x, y: p.y + 0.5, z: rail.position.z,
-              hx: 0.35, hy: 1.0, hz: seg.sampleLen * 3.05, ry, r: 0,
+              x: rail.position.x, y: midPt.y + 0.5, z: rail.position.z,
+              hx: 0.35, hy: 1.0, hz: spanLen * 0.51, ry, r: 0,
             });
           }
-          if (i % 12 === 0 && p.y > 0.5) {
+          if (i % 12 === 3 && midPt.y > 0.8) {
             const pillar = new THREE.Mesh(pillarGeo, bridgeMat);
-            pillar.position.set(p.x, p.y - 8, p.z);
+            pillar.position.set(midPt.x, midPt.y - 8, midPt.z);
             chunk.add(pillar);
           }
         }
@@ -366,8 +382,8 @@ export class OpenWorld {
     this.waterMesh.position.set(LAKE.x, WATER_LEVEL, LAKE.z);
     this.group.add(this.waterMesh);
 
-    // Outer ocean skirt around the island peninsula.
-    const oceanGeo = new THREE.RingGeometry(1180, 2600, 64).rotateX(-Math.PI / 2);
+    // Outer ocean skirt kept inside sky dome radius (2800m) so water never clips through horizon sky.
+    const oceanGeo = new THREE.RingGeometry(1180, 2450, 64).rotateX(-Math.PI / 2);
     this.ownedGeos.push(oceanGeo);
     const ocean = new THREE.Mesh(oceanGeo, waterMat);
     ocean.position.y = WATER_LEVEL - 0.15;
@@ -375,10 +391,11 @@ export class OpenWorld {
   }
 
   private buildJapaneseLandmarks() {
-    // 1. Horizon X Festival Start Gantry Arch with real countdown lights!
+    // 1. Horizon X Festival Start Gantry Arch placed 15m ahead of grid with countdown lights facing back toward drivers!
     const fest = this.graph.segments.get('festival_straight')!;
-    const p0 = fest.samples[0];
-    const ry0 = Math.atan2(fest.tangents[0].x, fest.tangents[0].z);
+    const gIdx = Math.min(fest.samples.length - 1, 5);
+    const p0 = fest.samples[gIdx];
+    const ry0 = Math.atan2(fest.tangents[gIdx].x, fest.tangents[gIdx].z);
     const archGroup = new THREE.Group();
     archGroup.position.set(p0.x, p0.y, p0.z);
     archGroup.rotation.y = ry0;
@@ -395,8 +412,8 @@ export class OpenWorld {
       post.castShadow = true;
       archGroup.add(post);
       this.addCollider({
-        id: `gantry_post_${sx}`, x: p0.x + fest.rights[0].x * sx * (fest.halfWidth + 1.1),
-        y: p0.y + 4, z: p0.z + fest.rights[0].z * sx * (fest.halfWidth + 1.1),
+        id: `gantry_post_${sx}`, x: p0.x + fest.rights[gIdx].x * sx * (fest.halfWidth + 1.1),
+        y: p0.y + 4, z: p0.z + fest.rights[gIdx].z * sx * (fest.halfWidth + 1.1),
         hx: 0.65, hy: 4.5, hz: 0.75, ry: ry0, r: 0,
       });
     }
@@ -409,7 +426,7 @@ export class OpenWorld {
     trim.position.y = 7.45;
     archGroup.add(beam, trim);
 
-    // 4 real start/drag countdown lights on the arch.
+    // 4 real start/drag countdown lights on the arch facing approaching grid drivers (-Z local).
     for (let i = 0; i < 4; i++) {
       const lm = new THREE.MeshBasicMaterial({ color: '#27272a', toneMapped: false });
       this.ownedMats.push(lm);
@@ -417,26 +434,34 @@ export class OpenWorld {
       const lg = new THREE.CircleGeometry(0.32, 16);
       this.ownedGeos.push(lg);
       const lamp = new THREE.Mesh(lg, lm);
-      lamp.position.set(-2.4 + i * 1.6, 8.1, -0.7);
+      lamp.position.set(-2.4 + i * 1.6, 8.1, -0.72);
       lamp.rotation.y = Math.PI;
       archGroup.add(lamp);
     }
     this.getChunk(p0.x, p0.z).add(archGroup);
 
-    // 2. Vermilion Torii-inspired shrine gate in Sora Valley!
-    const toriiPos = new THREE.Vector3(-520, this.graph.heightAt(-520, 40), 40);
+    // 2. Vermilion Torii-inspired shrine gate in Sora Valley with colliders & road tangent alignment!
+    const toriiHit = this.graph.nearestRoad(-520, 40, 2);
+    const toriiRy = toriiHit ? Math.atan2(toriiHit.tangent.x, toriiHit.tangent.z) : 0;
+    const toriiPos = toriiHit
+      ? new THREE.Vector3(toriiHit.point.x, toriiHit.point.y, toriiHit.point.z)
+      : new THREE.Vector3(-520, this.graph.heightAt(-520, 40), 40);
     const toriiMat = new THREE.MeshStandardMaterial({ color: '#b91c1c', roughness: 0.52, metalness: 0.08 });
     const toriiCap = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.65 });
     this.ownedMats.push(toriiMat, toriiCap);
     const torii = new THREE.Group();
     torii.position.copy(toriiPos);
+    torii.rotation.y = toriiRy;
+    const colGeo = new THREE.CylinderGeometry(0.45, 0.52, 9.2, 12);
+    this.ownedGeos.push(colGeo);
     for (const sx of [-1, 1]) {
-      const colGeo = new THREE.CylinderGeometry(0.45, 0.52, 9.2, 12);
-      this.ownedGeos.push(colGeo);
       const col = new THREE.Mesh(colGeo, toriiMat);
       col.position.set(sx * 9.5, 4.6, 0);
       col.castShadow = true;
       torii.add(col);
+      const wx = toriiPos.x + Math.cos(toriiRy) * sx * 9.5;
+      const wz = toriiPos.z - Math.sin(toriiRy) * sx * 9.5;
+      this.addCollider({ id: `torii_col_${sx}`, x: wx, y: toriiPos.y + 4.5, z: wz, hx: 0, hy: 4.6, hz: 0, ry: 0, r: 0.56 });
     }
     const nukiGeo = new THREE.BoxGeometry(22.5, 0.75, 0.65);
     const kasagiGeo = new THREE.BoxGeometry(25.5, 0.9, 1.4);
@@ -448,7 +473,7 @@ export class OpenWorld {
     torii.add(nuki, kasagi);
     this.getChunk(toriiPos.x, toriiPos.z).add(torii);
 
-    // 3. Shin-Minato Neon Billboards (original geometric festival graphics, glowing at night! Shared geometry!)
+    // 3. Shin-Minato Neon Billboards mounted on steel poles (no floating panels!).
     const neonColors = ['#ec4899', '#06b6d4', '#f59e0b', '#8b5cf6', '#10b981'];
     const neonMats = neonColors.map((col) => {
       const m = new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 1.4, roughness: 0.25 });
@@ -457,7 +482,8 @@ export class OpenWorld {
       return m;
     });
     const panelGeo = new THREE.BoxGeometry(0.35, 3.2, 8.2);
-    this.ownedGeos.push(panelGeo);
+    const bbPoleGeo = new THREE.BoxGeometry(0.28, 8.6, 0.28);
+    this.ownedGeos.push(panelGeo, bbPoleGeo);
     const urban = [...this.graph.segments.values()].filter((s) => s.roadType === 'urban');
     let bi = 0;
     for (const seg of urban) {
@@ -465,15 +491,22 @@ export class OpenWorld {
         const p = seg.samples[i];
         const r = seg.rights[i];
         const side = bi % 2 ? 1 : -1;
+        const bx = p.x + r.x * side * (seg.halfWidth + 7.5);
+        const bz = p.z + r.z * side * (seg.halfWidth + 7.5);
+        const bry = Math.atan2(seg.tangents[i].x, seg.tangents[i].z);
         const panel = new THREE.Mesh(panelGeo, neonMats[bi % neonMats.length]);
-        panel.position.set(p.x + r.x * side * (seg.halfWidth + 7.5), p.y + 8.5, p.z + r.z * side * (seg.halfWidth + 7.5));
-        panel.rotation.y = Math.atan2(seg.tangents[i].x, seg.tangents[i].z);
-        this.getChunk(panel.position.x, panel.position.z).add(panel);
+        panel.position.set(bx, p.y + 8.5, bz);
+        panel.rotation.y = bry;
+        const pole = new THREE.Mesh(bbPoleGeo, steel);
+        pole.position.set(bx, p.y + 4.3, bz);
+        const ch = this.getChunk(bx, bz);
+        ch.add(panel, pole);
+        this.addCollider({ id: `bb_pole_${bi}`, x: bx, y: p.y + 4.0, z: bz, hx: 0, hy: 4.3, hz: 0, ry: 0, r: 0.28 });
         bi++;
       }
     }
 
-    // 4. Drag strip Christmas Tree lights & Launch ramps for Danger Signs!
+    // 4. Drag strip Christmas Tree lights & Launch ramps matching RoadGraph analytical ramps!
     const drag = this.graph.segments.get('festival_drag')!;
     const dp = drag.samples[2];
     const treeMat = new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.5, metalness: 0.7 });
@@ -483,17 +516,50 @@ export class OpenWorld {
     const tree = new THREE.Mesh(treeGeo, treeMat);
     tree.position.set(dp.x - 11.2, dp.y + 1.9, dp.z);
     this.getChunk(tree.position.x, tree.position.z).add(tree);
+    this.addCollider({ id: 'drag_tree', x: tree.position.x, y: dp.y + 1.9, z: tree.position.z, hx: 0.3, hy: 1.9, hz: 0.3, ry: 0, r: 0 });
 
+    // Real-world sloped Danger Sign launch ramps matching RoadGraph.ramps identically!
     const rampMat = new THREE.MeshStandardMaterial({ color: '#f97316', roughness: 0.55 });
     this.ownedMats.push(rampMat);
-    for (const act of WORLD_ACTIVITIES.filter((a) => a.kind === 'danger_sign')) {
-      const rampGeo = new THREE.BoxGeometry(6.5, 0.45, 9);
+    for (const r of this.graph.ramps) {
+      const slopeLen = Math.hypot(r.halfLength * 2, r.rise);
+      const pitch = -Math.atan2(r.rise, r.halfLength * 2);
+      const rampGeo = new THREE.BoxGeometry(r.halfWidth * 2, 0.32, slopeLen);
       this.ownedGeos.push(rampGeo);
       const ramp = new THREE.Mesh(rampGeo, rampMat);
-      ramp.position.set(act.x, this.graph.heightAt(act.x, act.z) + 0.55, act.z);
-      ramp.rotation.x = -0.22;
+      ramp.position.set(r.x, r.y + r.rise * 0.5 - 0.12, r.z);
+      ramp.rotation.order = 'YXZ';
+      ramp.rotation.set(pitch, r.ry, 0);
       ramp.receiveShadow = true;
-      this.getChunk(act.x, act.z).add(ramp);
+      ramp.castShadow = true;
+      this.getChunk(r.x, r.z).add(ramp);
+    }
+
+    // 5. Japanese Touge reflective delineator posts (yūdō-hyō) along outer mountain curves!
+    const delinPoleGeo = new THREE.CylinderGeometry(0.05, 0.06, 1.05, 6);
+    const delinHeadGeo = new THREE.BoxGeometry(0.14, 0.18, 0.08);
+    const delinPostMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.6 });
+    const delinRedMat = new THREE.MeshStandardMaterial({ color: '#ef4444', emissive: '#ef4444', emissiveIntensity: 1.5, roughness: 0.25 });
+    this.ownedGeos.push(delinPoleGeo, delinHeadGeo);
+    this.ownedMats.push(delinPostMat, delinRedMat);
+    this.nightEmissives.push({ mat: delinRedMat, base: 1.5 });
+    for (const seg of this.graph.segmentList) {
+      if (seg.roadType !== 'touge') continue;
+      for (let i = 2; i < seg.samples.length - 2; i += 3) {
+        const curv = seg.curvatures[i];
+        if (Math.abs(curv) < 0.008) continue;
+        const outside = curv > 0 ? -1 : 1;
+        const p = seg.samples[i];
+        const r = seg.rights[i];
+        const dx = p.x + r.x * outside * (seg.halfWidth + 0.9);
+        const dz = p.z + r.z * outside * (seg.halfWidth + 0.9);
+        const post = new THREE.Mesh(delinPoleGeo, delinPostMat);
+        post.position.set(dx, p.y + 0.52, dz);
+        const refl = new THREE.Mesh(delinHeadGeo, delinRedMat);
+        refl.position.set(dx, p.y + 0.92, dz);
+        refl.rotation.y = Math.atan2(seg.tangents[i].x, seg.tangents[i].z);
+        this.getChunk(dx, dz).add(post, refl);
+      }
     }
   }
 
@@ -644,14 +710,15 @@ export class OpenWorld {
         }
       }
 
-      // Rural houses
+      // Rural houses (throttle house3 which is 47k tris / 48 mats for browser performance!)
       if (seg.roadType === 'rural') {
         for (let i = 6; i < seg.samples.length - 6; i += 14) {
           const p = seg.samples[i];
           const r = seg.rights[i];
           const ry = Math.atan2(seg.tangents[i].x, seg.tangents[i].z);
           const side = rnd() < 0.5 ? -1 : 1;
-          placeBuilding(pick(['house1', 'house2', 'house3', 'oldgarage']), p.x + r.x * side * (seg.halfWidth + 20 + rnd() * 24), p.z + r.z * side * (seg.halfWidth + 20 + rnd() * 24), ry);
+          const choice = rnd() < 0.14 ? 'house3' : pick(['house1', 'house2', 'oldgarage']);
+          placeBuilding(choice, p.x + r.x * side * (seg.halfWidth + 20 + rnd() * 24), p.z + r.z * side * (seg.halfWidth + 20 + rnd() * 24), ry);
         }
       }
     }
@@ -722,8 +789,9 @@ export class OpenWorld {
     }
   }
 
-  private instantiate(templates: Map<string, THREE.Group>) {
+  private instantiate(templates: Map<string, THREE.Group>, anisotropy = 8) {
     const tmp = new THREE.Matrix4();
+    const shadowExempt = new Set(['fern', 'shrub', 'mountain', 'cliff', 'crowd', 'flag', 'cone', 'barrel', 'hydrant', 'rowboat', 'tyres']);
 
     for (const [id, list] of this.placements) {
       const tpl = templates.get(id);
@@ -741,17 +809,19 @@ export class OpenWorld {
 
       tpl.traverse((o) => {
         const mesh = o as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        const srcMat = mesh.material as THREE.MeshStandardMaterial;
-        const mat = srcMat.clone();
+        if (!mesh.isMesh || !mesh.material) return;
+        const srcMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+        const mat = srcMat.clone() as THREE.MeshStandardMaterial;
         this.ownedMats.push(mat);
 
-        // Fix colorSpace & anisotropy on every environment GLB texture so roads/buildings/trees look sharp!
         const ensureTex = (tex: THREE.Texture | null | undefined, isColor: boolean) => {
           if (!tex) return;
-          tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-          tex.anisotropy = Math.max(tex.anisotropy, 8);
-          tex.needsUpdate = true;
+          const wantCs = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+          if (tex.colorSpace !== wantCs || tex.anisotropy !== anisotropy) {
+            tex.colorSpace = wantCs;
+            tex.anisotropy = anisotropy;
+            tex.needsUpdate = true;
+          }
         };
         ensureTex(mat.map, true);
         ensureTex(mat.emissiveMap, true);
@@ -779,15 +849,13 @@ export class OpenWorld {
             }
           }
           if (isLeafCard && mat.map) {
-            // Subtle backlit foliage lift so shadows don't crush leaves to pure black.
-            mat.emissive.set('#2b2b2b');
-            mat.emissiveMap = mat.map;
+            // Subtle sunlit translucency only during daytime (avoid glowing trees at midnight!).
             this.foliageMats.push(mat);
           }
         } else if (id === 'lamp' && /light/i.test(matName)) {
           mat.emissive.set('#fde68a');
-          mat.emissiveIntensity = 0.8;
-          this.nightEmissives.push({ mat, base: 1.4 });
+          mat.emissiveIntensity = 0;
+          this.nightEmissives.push({ mat, base: 1.5 });
         } else if (mat.transparent && mat.opacity >= 0.98 && !/glass|window|wire_/i.test(matName)) {
           mat.transparent = false;
           mat.depthWrite = true;
@@ -803,21 +871,21 @@ export class OpenWorld {
             inst.setMatrixAt(i, tmp.multiplyMatrices(mats[i], mesh.matrixWorld));
           }
           inst.computeBoundingSphere();
-          inst.castShadow = !['fern', 'shrub', 'mountain', 'cliff'].includes(id);
+          inst.castShadow = !shadowExempt.has(id);
           inst.receiveShadow = id !== 'mountain';
+          this.instancedMeshes.push(inst);
           if (k === 'horizon') {
             this.group.add(inst);
           } else {
             const [gx, gz] = k.split(',').map(Number);
             this.getChunk(gx * CHUNK_SIZE + 1, gz * CHUNK_SIZE + 1).add(inst);
-            // Distance-based LOD culling for dense small props!
             const lodDist =
               id === 'fern' || id === 'shrub' ? 180 :
               id === 'crowd' || id === 'cone' || id === 'hydrant' ? 280 :
               id === 'pine' || id === 'oak' || id === 'palm' || id === 'rock' ? 520 : 0;
             if (lodDist > 0 && inst.boundingSphere) {
               const c = inst.boundingSphere.center;
-              this.lodMeshes.push({ mesh: inst, x: c.x, z: c.z, maxDist: lodDist + inst.boundingSphere.radius });
+              this.lodMeshes.push({ mesh: inst, x: c.x, z: c.z, maxDist: lodDist });
             }
           }
         }
@@ -851,6 +919,8 @@ export class OpenWorld {
   }
 
   applySeason(season: SeasonType) {
+    if (this.lastSeason === season) return;
+    this.lastSeason = season;
     const tint = SEASON_TINTS[season];
     const white = new THREE.Color(0xffffff);
     const leafCol = new THREE.Color(tint.foliage);
@@ -867,8 +937,7 @@ export class OpenWorld {
       const snow = new THREE.Color('#dbeafe');
       for (let i = 0; i < pos.count; i++) {
         const y = pos.getY(i);
-        const z = pos.getZ(i);
-        if (y > tint.snowLine && z > 200) {
+        if (y > tint.snowLine) {
           col.setXYZ(i, snow.r, snow.g, snow.b);
         } else if (y > 0.8 && y <= 28) {
           col.setXYZ(i, base[i * 3] * 0.6 + g.r * 0.4, base[i * 3 + 1] * 0.6 + g.g * 0.4, base[i * 3 + 2] * 0.6 + g.b * 0.4);
@@ -892,13 +961,14 @@ export class OpenWorld {
 
   setNightFactor(nightFactor: number) {
     for (const item of this.nightEmissives) {
-      item.mat.emissiveIntensity = item.base * (0.25 + nightFactor * 1.45);
+      // Midday off (0.0); glows cleanly across dusk & night.
+      item.mat.emissiveIntensity = item.base * Math.min(1.6, nightFactor * 1.45);
     }
   }
 
-  /** Streams chunks in/out around the camera position based on quality chunkRadius. */
-  update(cam: THREE.Vector3, dt: number, chunkRadius = 3) {
-    const maxDist = (chunkRadius + 0.85) * CHUNK_SIZE;
+  /** Streams chunks in/out around the camera position based on quality chunkRadius and drawDistScale. */
+  update(cam: THREE.Vector3, dt: number, chunkRadius = 3, drawDistScale = 1.0) {
+    const maxDist = (chunkRadius + 0.85) * CHUNK_SIZE * Math.max(0.6, drawDistScale);
     let active = 0;
     for (const chunk of this.chunks.values()) {
       const dist = Math.hypot(chunk.userData.cx - cam.x, chunk.userData.cz - cam.z);
@@ -908,31 +978,36 @@ export class OpenWorld {
     }
     this.activeChunkCount = active;
 
-    // Fine-grained distance LOD culling inside active chunks for high-density props.
+    // Fine-grained distance LOD culling only inside visible chunks.
     for (let i = 0; i < this.lodMeshes.length; i++) {
       const lm = this.lodMeshes[i];
-      lm.mesh.visible = Math.hypot(lm.x - cam.x, lm.z - cam.z) <= lm.maxDist;
+      if (lm.mesh.parent && !lm.mesh.parent.visible) continue;
+      lm.mesh.visible = Math.hypot(lm.x - cam.x, lm.z - cam.z) <= lm.maxDist * drawDistScale;
     }
 
-    // Animate water normal ripples.
-    for (const wm of this.waterMat) {
-      if (wm.normalMap) {
-        wm.normalMap.offset.x += dt * 0.01;
-        wm.normalMap.offset.y += dt * 0.006;
+    if (dt > 0) {
+      this.animTime += dt;
+      // Animate water normal ripples only when unpaused.
+      for (const wm of this.waterMat) {
+        if (wm.normalMap) {
+          wm.normalMap.offset.x += dt * 0.01;
+          wm.normalMap.offset.y += dt * 0.006;
+        }
       }
-    }
-
-    // Subtle floating animation on open-world activity beacons.
-    const t = performance.now() * 0.002;
-    for (const b of this.beaconMeshes) {
-      b.mesh.position.y = b.baseY + Math.sin(t + b.phase) * 0.55;
-      b.mesh.rotation.z = t * 0.5 + b.phase;
+      // Subtle floating animation on open-world activity beacons.
+      const t = this.animTime * 2.0;
+      for (const b of this.beaconMeshes) {
+        b.mesh.position.y = b.baseY + Math.sin(t + b.phase) * 0.55;
+        b.mesh.rotation.z = t * 0.5 + b.phase;
+      }
     }
   }
 
   dispose() {
     this.group.removeFromParent();
     this.setGpsRibbon(null);
+    for (const inst of this.instancedMeshes) inst.dispose();
+    this.instancedMeshes = [];
     this.ownedGeos.forEach((g) => g.dispose());
     this.ownedMats.forEach((m) => m.dispose());
     this.ownedTex.forEach((t) => t.dispose());

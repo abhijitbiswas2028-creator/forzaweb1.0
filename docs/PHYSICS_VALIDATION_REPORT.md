@@ -31,3 +31,14 @@ Engine: Rapier 3D WASM (`@dimforge/rapier3d-compat@0.21.0`) · Fixed timestep: `
 ## Milestone 6 Update — SVJ & 16-LOD Contact Verification (2026-12-28)
 - Re-verified `svj.glb`, `svj_lod1.glb`, `svj_lod2.glb`, and all remaining 14 LOD GLBs after Milestone 5 `bodyBaseY` & `mountY` repair: zero body drop, zero wheel-above-roof errors, exact authored arch alignment.
 - `npm test`: **15/15 PASSED**.
+
+## Milestone 7 — Wheel Geometry and Ground Synchronization (2026-12-28)
+- Physics wheel X/Z centers and tire radii are updated from each loaded complete wheel assembly, including rubber extracted from body meshes. The existing spring sampling point keeps a `+0.08 m` local-Y tuning offset and its vertical clearance formula uses `0.65 × radius`; this is a simplified spring model, not an exact tire raycast. The rendered tire assemblies use the measured centers and actual sampled ground heights.
+- The vehicle uses `RoadGraph.heightAndSurfaceAt()` for ground samples; there are no Rapier wheel raycasts or raycast origins in this implementation. Player and rival wheels now apply only the residual vertical displacement after root pitch/roll, avoiding the previous double slope correction.
+- Regression coverage passed for four wheels on all 19 main GLBs and all 16 LODs, including suspension, steering, rolling, tire-ground contact, and AMG GT rear symmetry. `npm test`: **15/15 PASS**; `npx tsc --noEmit`: **PASS**; production build: **PASS**.
+- Real-browser suspension/road-contact observation remains **BLOCKED** pending a browser with WebGL.
+
+## Milestone 8 — Physics Stability, Forces & Performance Update (2026-12-28)
+- Combined all static environment colliders into **1 shared fixed Rapier `RigidBody`** (eliminated 2,500+ separate fixed bodies): 4-car 60 Hz physics step dropped from `mean=0.30 / p95=0.57 / max=1.91 ms` to **`mean=0.18 / p95=0.33 / max=0.64 ms`** (0 body leaks across 600 ticks).
+- Fixed: manual transmission isolated to `v.isPlayer` (AI auto-shifts), reverse service braking, slope-tangent 3D tire forces (full force retained on steep Touge grades), Newton-safe anti-roll bar clamping, slammed `-0.06` ride-height safety floor clearance, axis-specific boundary reflection, deterministic `simTime` collision cooldown + vertical `dvy` landing impact detection, upside-down singularity recovery, driven-axle RPM radius, `NaN`/negative `dt` guard, idempotent double-dispose, `equilibriumY` interpolation, and continuous `RoadGraph` segment projection + analytical Danger Sign launch ramps.
+- `npm test`: **19 / 19 PASS**; `npx tsc --noEmit`: **0 errors**; `npm run build`: **PASS**. Real-browser driving observation remains **BLOCKED**.

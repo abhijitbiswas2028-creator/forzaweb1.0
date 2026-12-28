@@ -11,6 +11,7 @@ export interface AiRacerState {
   personality: DriverPersonality;
   routePoints: THREE.Vector3[];
   routeIndex: number;
+  lastFrac?: number;
   lap: number;
   progress: number;
   finished: boolean;
@@ -52,7 +53,8 @@ export function computeAiRaceInput(
   gripMu: number,
   difficulty: Difficulty,
   opponents: { x: number; z: number; speed: number }[],
-  dt: number
+  dt: number,
+  isLoop = true
 ): ControlInput {
   const pts = ai.routePoints;
   const N = pts.length;
@@ -61,11 +63,12 @@ export function computeAiRaceInput(
   const traits = PERSONALITY_TRAITS[ai.personality];
   const diffScale = DIFFICULTY_SCALE[difficulty];
 
-  // Advance route index to nearest waypoint ahead.
+  // Advance route index to nearest waypoint ahead (wrap ONLY on loops, clamp on point-to-point!).
   let bestIdx = ai.routeIndex;
   let bestD2 = Infinity;
   for (let offset = -4; offset <= 24; offset++) {
-    const idx = ((ai.routeIndex + offset) % N + N) % N;
+    const raw = ai.routeIndex + offset;
+    const idx = isLoop ? ((raw % N) + N) % N : clamp(raw, 0, N - 1);
     const dx = pts[idx].x - pos.x;
     const dz = pts[idx].z - pos.z;
     const d2 = dx * dx + dz * dz;
@@ -76,7 +79,7 @@ export function computeAiRaceInput(
   }
   ai.routeIndex = bestIdx;
 
-  // Recovery maneuver if pinned against a barrier.
+  // Recovery maneuver if pinned against a barrier (alternates direction cleanly).
   if (speedMs < 1.2 && ai.recoverTimer <= 0) {
     ai.stuckTimer += dt;
     if (ai.stuckTimer > 2.2) {
@@ -88,26 +91,28 @@ export function computeAiRaceInput(
   }
   if (ai.recoverTimer > 0) {
     ai.recoverTimer -= dt;
-    ai.lastControl = { throttle: 0, brake: 0.75, steer: -0.55, handbrake: false };
+    const revSteer = (ai.laneOffset >= 0 ? -0.55 : 0.55);
+    ai.lastControl = { throttle: 0, brake: 0.75, steer: revSteer, handbrake: false };
     return ai.lastControl;
   }
 
   // Look ahead farther as speed increases.
   const lookSteps = Math.max(4, Math.min(18, Math.round(4 + speedMs * 0.28)));
-  const targetIdx = (bestIdx + lookSteps) % N;
+  const targetIdx = isLoop ? (bestIdx + lookSteps) % N : Math.min(N - 1, bestIdx + lookSteps);
   const target = pts[targetIdx];
 
-  // Simple lateral avoidance / overtaking bias when approaching a slower car.
-  let avoidBias = ai.laneOffset * 0.25;
+  // Lateral avoidance clamped within road half-corridor so AI never steers off cliffs.
+  let avoidBias = clamp(ai.laneOffset * 0.25, -2.5, 2.5);
   for (const opp of opponents) {
     const dx = opp.x - pos.x;
     const dz = opp.z - pos.z;
     const fwdDist = dx * Math.sin(heading) + dz * Math.cos(heading);
     const latDist = dx * Math.cos(heading) - dz * Math.sin(heading);
     if (fwdDist > 2 && fwdDist < 16 && Math.abs(latDist) < 3.0) {
-      avoidBias += (latDist >= 0 ? -3.2 : 3.2) * traits.aggression;
+      avoidBias += (latDist >= 0 ? -2.8 : 2.8) * traits.aggression;
     }
   }
+  avoidBias = clamp(avoidBias, -4.5, 4.5);
 
   const tx = target.x + Math.cos(heading) * avoidBias;
   const tz = target.z - Math.sin(heading) * avoidBias;
@@ -118,8 +123,8 @@ export function computeAiRaceInput(
 
   // Curvature-based speed planning over look-ahead window!
   const pA = pts[bestIdx];
-  const pB = pts[(bestIdx + 6) % N];
-  const pC = pts[(bestIdx + 12) % N];
+  const pB = pts[isLoop ? (bestIdx + 7) % N : Math.min(N - 1, bestIdx + 7)];
+  const pC = pts[isLoop ? (bestIdx + 14) % N : Math.min(N - 1, bestIdx + 14)];
   const h1 = Math.atan2(pB.x - pA.x, pB.z - pA.z);
   const h2 = Math.atan2(pC.x - pB.x, pC.z - pB.z);
   let turn = Math.abs(h2 - h1);
@@ -127,8 +132,7 @@ export function computeAiRaceInput(
   const segLen = Math.max(4, pA.distanceTo(pB) + pB.distanceTo(pC));
   const curvature = Math.max(0.001, turn / segLen);
 
-  // Cornering limit from real physics: v = sqrt(mu * g / curvature).
-  const cornerLimit = Math.sqrt((gripMu * 9.81) / curvature) * diffScale / traits.brakingSafety;
+  const cornerLimit = Math.sqrt((Math.max(0.35, gripMu) * 9.81) / curvature) * diffScale / traits.brakingSafety;
   const targetSpeed = Math.min(92 * diffScale, Math.max(12, cornerLimit));
 
   const steer = clamp(err * 2.1, -1, 1);

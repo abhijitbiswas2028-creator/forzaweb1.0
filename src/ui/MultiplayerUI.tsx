@@ -22,7 +22,7 @@ export function MultiplayerUI({ game, save, mp, onNav }: MultiplayerUIProps) {
     mp.status === 'error' ? 'text-red-400' : 'text-zinc-400';
 
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-center bg-[#080b12]/95 p-5">
+    <div className="fixed inset-0 z-20 flex items-center justify-center overflow-y-auto bg-[#080b12]/95 p-5">
       <div className={`${panel} flex w-full max-w-2xl flex-col gap-4 p-6`}>
         <div className="flex items-start justify-between">
           <div>
@@ -41,7 +41,7 @@ export function MultiplayerUI({ game, save, mp, onNav }: MultiplayerUIProps) {
           <span>Remote Players: <b>{mp.players.length}</b></span>
         </div>
 
-        {mp.error && <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">{mp.error}</div>}
+        {mp.error && <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">{mp.error}</div>}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="text-[11px] uppercase tracking-wider text-zinc-400">
@@ -58,12 +58,13 @@ export function MultiplayerUI({ game, save, mp, onNav }: MultiplayerUIProps) {
           {mp.status !== 'connected' ? (
             <button
               className={btnPrimary}
+              disabled={mp.status === 'connecting'}
               onClick={() => {
                 game.updateSave((s) => { s.mpServerUrl = url; });
                 game.mp.connect(url, room, save.playerName);
               }}
             >
-              Connect to Room
+              {mp.status === 'connecting' ? 'Connecting...' : 'Connect to Room'}
             </button>
           ) : (
             <button className={btn} onClick={() => game.mp.disconnect()}>Disconnect</button>

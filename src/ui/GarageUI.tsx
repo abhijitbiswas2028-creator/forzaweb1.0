@@ -60,7 +60,7 @@ export function GarageUI({ game, status, save, onNav, refresh }: GarageUIProps) 
     return pb - pa;
   });
 
-  const cmpSpec = VEHICLES.find((v) => v.id === compareId) ?? VEHICLES[1];
+  const cmpSpec = VEHICLES.find((v) => v.id === (compareId === id ? (VEHICLES[0].id === id ? VEHICLES[1].id : VEHICLES[0].id) : compareId)) ?? VEHICLES[1];
   const cmpEff = computeEffectiveSpecs(cmpSpec.id, cmpSpec.top, cmpSpec.offroad, game.custom(cmpSpec.id));
 
   const tabs: { id: GarageTab; label: string }[] = [
@@ -197,9 +197,11 @@ export function GarageUI({ game, status, save, onNav, refresh }: GarageUIProps) 
             </div>
             <div className="text-[10px] uppercase tracking-wider text-zinc-400">Brake Caliper Colour</div>
             <div className="flex flex-wrap gap-1.5">
+              <button className={`${btn} !px-2 !py-0.5`} onClick={() => { void game.setCustom({ caliper: null }); refresh(); }}>Stock</button>
               {CALIPERS.map((c) => (
                 <button
                   key={c}
+                  aria-label={`caliper ${c}`}
                   onClick={() => { void game.setCustom({ caliper: c }); refresh(); }}
                   className={`h-6 w-6 cursor-pointer rounded-full border-2 ${custom.caliper === c ? 'border-white' : 'border-white/20'}`}
                   style={{ background: c }}
@@ -273,10 +275,12 @@ export function GarageUI({ game, status, save, onNav, refresh }: GarageUIProps) 
             {tuningSlider('Final Drive Ratio', 'finalDrive', 2.5, 5.0, 0.05, (v) => v.toFixed(2))}
             {tuningSlider('Front Camber', 'camberFront', -4, 0, 0.1, (v) => `${v.toFixed(1)}°`)}
             {tuningSlider('Rear Camber', 'camberRear', -4, 0, 0.1, (v) => `${v.toFixed(1)}°`)}
+            {tuningSlider('Front Toe', 'toeFront', -1, 1, 0.05, (v) => `${v.toFixed(2)}°`)}
             {tuningSlider('Spring Stiffness', 'springStiffness', 0.6, 1.6, 0.05, (v) => `${Math.round(v * 100)}%`)}
             {tuningSlider('Damper Rate', 'damping', 0.6, 1.6, 0.05, (v) => `${Math.round(v * 100)}%`)}
             {tuningSlider('Ride Height', 'rideHeight', -0.06, 0.08, 0.005, (v) => `${(v * 100).toFixed(1)} cm`)}
             {tuningSlider('Front Anti-Roll Bar', 'antiRollFront', 0.5, 1.5, 0.05, (v) => `${Math.round(v * 100)}%`)}
+            {tuningSlider('Rear Anti-Roll Bar', 'antiRollRear', 0.5, 1.5, 0.05, (v) => `${Math.round(v * 100)}%`)}
             {tuningSlider('Brake Balance (Front)', 'brakeBalance', 0.35, 0.75, 0.01, (v) => `${Math.round(v * 100)}%`)}
             {tuningSlider('Differential Lock', 'diffLock', 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)}
             {tuningSlider('Aero Downforce', 'downforce', 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)}

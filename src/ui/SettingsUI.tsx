@@ -47,7 +47,7 @@ export function SettingsUI({ game, status, save, onNav, refresh }: SettingsUIPro
             <input type="checkbox" checked={save.dynamicRes} onChange={(e) => upd((s) => { s.dynamicRes = e.target.checked; })} />
           </label>
           <label className="flex items-center justify-between text-xs text-zinc-300">
-            <span>Prefer WebGPU (Experimental, reloads)</span>
+            <span>Prefer WebGPU (WebGL2 baseline active)</span>
             <input type="checkbox" checked={save.preferWebGpu} onChange={(e) => upd((s) => { s.preferWebGpu = e.target.checked; })} />
           </label>
           <label className="flex items-center justify-between text-xs text-zinc-300">
@@ -195,9 +195,14 @@ export function SettingsUI({ game, status, save, onNav, refresh }: SettingsUIPro
           <div className="flex gap-2">
             <button
               className={`${btn} flex-1`}
-              onClick={() => {
-                void navigator.clipboard?.writeText(game.exportSave());
-                setMsg('Save JSON copied to clipboard.');
+              onClick={async () => {
+                try {
+                  if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
+                  await navigator.clipboard.writeText(game.exportSave());
+                  setMsg('Save JSON copied to clipboard.');
+                } catch {
+                  setMsg('Clipboard blocked — download JSON via browser console or allow permissions.');
+                }
               }}
             >
               Export Save

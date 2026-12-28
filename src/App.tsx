@@ -62,7 +62,9 @@ export default function App() {
     }
 
     gameRef.current = g;
-    (window as unknown as { game: Game }).game = g;
+    if (import.meta.env.DEV) {
+      (window as unknown as { game?: Game }).game = g;
+    }
     g.onStatus = setStatus;
     g.onSaveChange = setSave;
     g.onHud = setHud;
@@ -76,6 +78,9 @@ export default function App() {
     return () => {
       g.dispose();
       gameRef.current = null;
+      if (import.meta.env.DEV) {
+        delete (window as unknown as { game?: Game }).game;
+      }
     };
   }, []);
 
@@ -152,9 +157,18 @@ function MiniMap({ game }: { game: Game }) {
       ref={ref}
       width={360}
       height={360}
+      role="button"
+      tabIndex={0}
+      aria-label="Open interactive GPS World Map"
       onClick={() => game.setScreen('map')}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          game.setScreen('map');
+        }
+      }}
       title="Click to open interactive GPS World Map"
-      className="pointer-events-auto absolute left-3 top-3 h-44 w-44 cursor-pointer rounded-full border-2 border-white/25 max-md:h-28 max-md:w-28"
+      className="pointer-events-auto absolute left-3 top-3 h-44 w-44 cursor-pointer rounded-full border-2 border-white/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-400 max-md:h-28 max-md:w-28"
     />
   );
 }

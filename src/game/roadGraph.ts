@@ -391,10 +391,10 @@ export const WORLD_ACTIVITIES: WorldActivity[] = [
   { id: 'dz_metro', kind: 'drift_zone', name: 'Harbour Neon Drift', description: 'Slide wide beneath the city lights.', district: 'metro', x: 565, y: 0, z: -290, radius: 65, target: 2200 },
   { id: 'dz_rural', kind: 'drift_zone', name: 'Sora Gravel Slide', description: 'Long sideways dirt drift in the valley.', district: 'rural', x: -260, y: 18, z: 285, radius: 65, target: 1800 },
 
-  // Danger Signs (jumps)
-  { id: 'ds_festival', kind: 'danger_sign', name: 'Paddock Launch Ramp', description: 'Launch clear down the festival apron.', district: 'festival', x: -165, y: 0, z: -515, radius: 16, target: 65 },
-  { id: 'ds_valley', kind: 'danger_sign', name: 'Terrace Crest Jump', description: 'Hit the dirt crest with full rally commit.', district: 'rural', x: -410, y: 14, z: 165, radius: 16, target: 50 },
-  { id: 'ds_coast', kind: 'danger_sign', name: 'Breakwater Leap', description: 'Soar alongside the harbour shoreline.', district: 'coast', x: 480, y: 0, z: -430, radius: 16, target: 55 },
+  // Danger Signs (jumps) — placed cleanly along straights/crests off racing intersections
+  { id: 'ds_festival', kind: 'danger_sign', name: 'Paddock Launch Ramp', description: 'Launch clear down the festival apron.', district: 'festival', x: -120, y: 0, z: -515, radius: 18, target: 65 },
+  { id: 'ds_valley', kind: 'danger_sign', name: 'Terrace Crest Jump', description: 'Hit the dirt crest with full rally commit.', district: 'rural', x: -410, y: 14, z: 165, radius: 18, target: 50 },
+  { id: 'ds_coast', kind: 'danger_sign', name: 'Breakwater Leap', description: 'Soar alongside the harbour shoreline.', district: 'coast', x: 390, y: 0, z: -480, radius: 18, target: 55 },
 
   // Barn Finds (hidden classic restorations)
   { id: 'bf_gt500', kind: 'barn_find', name: 'Sora Old Barn', description: 'Dusty timber barn concealing a 1967 Mustang.', district: 'rural', x: -640, y: 4, z: -60, radius: 22, rewardCar: 'gt500' },
@@ -430,11 +430,23 @@ export interface RouteResult {
 
 const GRID_CELL = 40;
 
+export interface DangerSignRamp {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  ry: number; // forward +Z rotated by ry (ramp rises along forward direction)
+  halfWidth: number;
+  halfLength: number;
+  rise: number; // total height gained along ramp length
+}
+
 export class RoadGraph {
   readonly nodes = new Map<string, RoadNode>();
   readonly segments = new Map<string, RoadSegment>();
   readonly segmentList: RoadSegment[] = [];
   readonly mainLoop: { samples: THREE.Vector3[]; tangents: THREE.Vector3[]; rights: THREE.Vector3[]; normals: THREE.Vector3[]; length: number; sampleLen: number };
+  readonly ramps: DangerSignRamp[] = [];
   private spatialGrid = new Map<string, { seg: RoadSegment; i: number }[]>();
   private heights = new Float32Array((TERRAIN_SEG + 1) * (TERRAIN_SEG + 1));
   readonly totalRoadLengthM: number;
@@ -491,6 +503,27 @@ export class RoadGraph {
     };
 
     this.buildHeightfield();
+
+    // Build authoritative analytical Danger Sign launch ramps aligned to road tangents
+    // so rendered ramps and physics ground height agree identically!
+    for (const act of WORLD_ACTIVITIES) {
+      if (act.kind !== 'danger_sign') continue;
+      const hit = this.nearestRoad(act.x, act.z, 3);
+      const ry = hit ? Math.atan2(hit.tangent.x, hit.tangent.z) : 0;
+      const rx = hit ? hit.point.x + hit.right.x * 2.2 : act.x;
+      const rz = hit ? hit.point.z + hit.right.z * 2.2 : act.z;
+      const baseY = hit ? hit.point.y + 0.02 : this.terrainHeightRaw(rx, rz);
+      this.ramps.push({
+        id: act.id,
+        x: rx,
+        y: baseY,
+        z: rz,
+        ry,
+        halfWidth: 3.25,
+        halfLength: 5.5,
+        rise: 2.35,
+      });
+    }
   }
 
   private buildSegment(e: RawEdge): RoadSegment {
@@ -561,7 +594,7 @@ export class RoadGraph {
     };
   }
 
-  /** Fast O(1) spatial hash nearest-road lookup. */
+  /** Continuous O(1) spatial-hash nearest-road lookup with polyline segment projection (no 5m stair-stepping!). */
   nearestRoad(x: number, z: number, maxSearchCells = 2): RoadHit | null {
     const cx = Math.floor(x / GRID_CELL);
     const cz = Math.floor(z / GRID_CELL);
@@ -591,24 +624,64 @@ export class RoadGraph {
 
     if (bestSeg === null) return null;
     const seg: RoadSegment = bestSeg;
-    const point = seg.samples[bestIdx];
-    const tangent = seg.tangents[bestIdx];
-    const right = seg.rights[bestIdx];
-    const normal = seg.normals[bestIdx];
-    const dx = x - point.x;
-    const dz = z - point.z;
-    const dist = Math.sqrt(bestD2);
-    const signedOffset = dx * right.x + dz * right.z;
+    const nS = seg.samples.length;
+
+    // Project (x, z) continuously onto adjacent segment edges so Y, tangent & normal interpolate smoothly.
+    let bestProjDist2 = bestD2;
+    let projPt = seg.samples[bestIdx];
+    let projTan = seg.tangents[bestIdx];
+    let projRight = seg.rights[bestIdx];
+    let projNorm = seg.normals[bestIdx];
+    let projCurv = seg.curvatures[bestIdx];
+
+    for (let eIdx = Math.max(0, bestIdx - 1); eIdx < Math.min(nS - 1, bestIdx + 1); eIdx++) {
+      const a = seg.samples[eIdx];
+      const b = seg.samples[eIdx + 1];
+      const abx = b.x - a.x;
+      const abz = b.z - a.z;
+      const abLen2 = abx * abx + abz * abz;
+      if (abLen2 < 1e-6) continue;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * abx + (z - a.z) * abz) / abLen2));
+      const px = a.x + abx * t;
+      const pz = a.z + abz * t;
+      const d2 = (px - x) ** 2 + (pz - z) ** 2;
+      if (d2 < bestProjDist2) {
+        bestProjDist2 = d2;
+        projPt = new THREE.Vector3(px, a.y + (b.y - a.y) * t, pz);
+        projTan = seg.tangents[eIdx].clone().lerp(seg.tangents[eIdx + 1], t).normalize();
+        projRight = seg.rights[eIdx].clone().lerp(seg.rights[eIdx + 1], t).normalize();
+        projNorm = seg.normals[eIdx].clone().lerp(seg.normals[eIdx + 1], t).normalize();
+        projCurv = seg.curvatures[eIdx] + (seg.curvatures[eIdx + 1] - seg.curvatures[eIdx]) * t;
+      }
+    }
+
+    const dx = x - projPt.x;
+    const dz = z - projPt.z;
+    const dist = Math.sqrt(bestProjDist2);
+    // Note: in Three.js (+X left, +Y up, +Z forward), (t.z, 0, -t.x) points LEFT of travel tangent.
+    const signedOffset = dx * projRight.x + dz * projRight.z;
     const absOff = Math.abs(signedOffset);
-    const onRoad = absOff <= seg.halfWidth + 0.5;
-    const onKerb = !onRoad && absOff <= seg.halfWidth + 1.8 && seg.surface === 'asphalt' && Math.abs(seg.curvatures[bestIdx]) > 0.015;
+    const onRoad = absOff <= seg.halfWidth + 0.5 && dist <= seg.halfWidth + 2.5;
+    const onKerb = !onRoad && absOff <= seg.halfWidth + 1.8 && dist <= seg.halfWidth + 3.2 && seg.surface === 'asphalt' && Math.abs(projCurv) > 0.014;
     const surface: SurfaceType = onKerb
       ? 'kerb'
       : onRoad
         ? seg.surface
         : this.offroadSurfaceAt(x, z);
 
-    return { segment: seg, index: bestIdx, point, tangent, right, normal, dist, signedOffset, onRoad, onKerb, surface };
+    return {
+      segment: seg,
+      index: bestIdx,
+      point: projPt,
+      tangent: projTan,
+      right: projRight,
+      normal: projNorm,
+      dist,
+      signedOffset,
+      onRoad,
+      onKerb,
+      surface,
+    };
   }
 
   districtAt(x: number, z: number): DistrictId {
@@ -667,9 +740,12 @@ export class RoadGraph {
           if (ld < LAKE.r) h = Math.min(h, -4.5 * underDeck + h * (1 - underDeck));
         }
 
-        // Guarantee Festival drag strip is laser-flat.
-        if (Math.abs(x + 240) < 42 && z < -490 && z > -1030) {
-          h = 0;
+        // Smoothly flatten Festival drag strip without sheer terrain cliff walls at edges.
+        if (Math.abs(x + 240) < 68 && z < -460 && z > -1060) {
+          const sx = 1 - smooth(Math.abs(x + 240), 22, 68);
+          const sz = z < -980 ? 1 - smooth(-980 - z, 15, 80) : z > -510 ? 1 - smooth(z + 510, 15, 50) : 1;
+          const flat = sx * sz;
+          h = h * (1 - flat);
         }
 
         this.heights[j * (TERRAIN_SEG + 1) + i] = h;
@@ -693,30 +769,56 @@ export class RoadGraph {
     return fx + fz < 1 ? a + (b - a) * fx + (c - a) * fz : d + (c - d) * (1 - fx) + (b - d) * (1 - fz);
   }
 
+  /** Returns ramp surface height if (x, z) lies on a Danger Sign launch ramp, else null. */
+  private rampHeightAt(x: number, z: number): number | null {
+    for (let i = 0; i < this.ramps.length; i++) {
+      const r = this.ramps[i];
+      const dx = x - r.x;
+      const dz = z - r.z;
+      const cs = Math.cos(-r.ry);
+      const sn = Math.sin(-r.ry);
+      const lx = dx * cs + dz * sn;
+      const lz = -dx * sn + dz * cs;
+      if (Math.abs(lx) <= r.halfWidth && Math.abs(lz) <= r.halfLength) {
+        const u = (lz + r.halfLength) / (r.halfLength * 2); // 0 at base -> 1 at lip
+        return r.y + u * r.rise;
+      }
+    }
+    return null;
+  }
+
   /**
-   * Authoritative drivable ground height: respects elevated bridges and smooth road surfaces
-   * so cars never fall through the Akagi Cross-Bay Express Bridge or sink into mountain switchbacks.
+   * Authoritative drivable ground height: unified with heightAndSurfaceAt(), respects
+   * elevated bridges, analytical launch ramps, and smooth road shoulder transitions.
    */
   heightAt(x: number, z: number): number {
-    const raw = this.terrainHeightRaw(x, z);
-    const hit = this.nearestRoad(x, z, 1);
-    if (hit && hit.dist <= hit.segment.halfWidth + 2.2) {
-      const roadY = hit.point.y + 0.02;
-      if (hit.segment.roadType === 'bridge') return roadY;
-      return Math.max(raw, roadY - 0.04);
-    }
-    return raw;
+    return this.heightAndSurfaceAt(x, z).y;
   }
 
   heightAndSurfaceAt(x: number, z: number): { y: number; surface: SurfaceType; road: RoadHit | null } {
+    const raw = this.terrainHeightRaw(x, z);
     const road = this.nearestRoad(x, z, 1);
-    if (road && road.dist <= road.segment.halfWidth + 2.0) {
-      const y = road.segment.roadType === 'bridge'
-        ? road.point.y + 0.02
-        : Math.max(this.terrainHeightRaw(x, z), road.point.y + 0.02);
-      return { y, surface: road.surface, road };
+    const rampY = this.rampHeightAt(x, z);
+    if (road) {
+      const absOff = Math.abs(road.signedOffset);
+      if (absOff <= road.segment.halfWidth + 1.8 && road.dist <= road.segment.halfWidth + 3.0) {
+        const roadY = road.point.y + 0.02;
+        const baseY = road.segment.roadType === 'bridge' ? roadY : Math.max(raw, roadY);
+        return {
+          y: rampY !== null ? Math.max(baseY, rampY) : baseY,
+          surface: rampY !== null ? 'kerb' : road.surface,
+          road,
+        };
+      }
+      if (road.segment.roadType !== 'bridge' && absOff <= road.segment.halfWidth + 5.0 && road.dist <= road.segment.halfWidth + 6.0) {
+        // Smooth shoulder blend eliminating vertical cliff step at road edge!
+        const blend = 1 - smooth(absOff, road.segment.halfWidth + 1.8, road.segment.halfWidth + 5.0);
+        const y = raw * (1 - blend) + (road.point.y + 0.02) * blend;
+        return { y: rampY !== null ? Math.max(y, rampY) : y, surface: this.offroadSurfaceAt(x, z), road };
+      }
     }
-    return { y: this.terrainHeightRaw(x, z), surface: this.offroadSurfaceAt(x, z), road };
+    const finalY = rampY !== null ? Math.max(raw, rampY) : raw;
+    return { y: finalY, surface: rampY !== null ? 'kerb' : this.offroadSurfaceAt(x, z), road };
   }
 
   /**
@@ -803,8 +905,11 @@ export class RoadGraph {
     const endNode = this.closestNode(toX, toZ);
     if (!startNode || !endNode) return null;
 
+    // Admissible travel-time A*: heuristic = Euclidean distance / 100 m/s (<= any legal segment time).
+    const MAX_HEURISTIC_MS = 100;
+    const hCost = (ax: number, az: number, bx: number, bz: number) => Math.hypot(bx - ax, bz - az) / MAX_HEURISTIC_MS;
     const gScore = new Map<string, number>([[startNode.id, 0]]);
-    const fScore = new Map<string, number>([[startNode.id, Math.hypot(endNode.x - startNode.x, endNode.z - startNode.z)]]);
+    const fScore = new Map<string, number>([[startNode.id, hCost(startNode.x, startNode.z, endNode.x, endNode.z)]]);
     const cameFrom = new Map<string, { prev: string; segId: string }>();
     const open = new Set<string>([startNode.id]);
 
@@ -826,13 +931,13 @@ export class RoadGraph {
         const seg = this.segments.get(segId)!;
         const neighborId = seg.fromNode === currentId ? seg.toNode : seg.fromNode;
         const neighbor = this.nodes.get(neighborId)!;
-        // Weight slightly by road speed preference so GPS favours fast highways where appropriate.
-        const cost = seg.length * (120 / Math.max(60, seg.speedLimitKmh));
+        const speedMs = Math.max(12, Math.min(MAX_HEURISTIC_MS, seg.speedLimitKmh / 3.6));
+        const cost = seg.length / speedMs;
         const tentative = (gScore.get(currentId) ?? Infinity) + cost;
         if (tentative < (gScore.get(neighborId) ?? Infinity)) {
           cameFrom.set(neighborId, { prev: currentId, segId });
           gScore.set(neighborId, tentative);
-          fScore.set(neighborId, tentative + Math.hypot(endNode.x - neighbor.x, endNode.z - neighbor.z));
+          fScore.set(neighborId, tentative + hCost(neighbor.x, neighbor.z, endNode.x, endNode.z));
           open.add(neighborId);
         }
       }
@@ -860,10 +965,17 @@ export class RoadGraph {
       for (let k = 0; k < pts.length; k += 2) {
         waypoints.push(pts[k].clone());
       }
+      const lastPt = pts[pts.length - 1];
+      if (!waypoints.length || waypoints[waypoints.length - 1].distanceToSquared(lastPt) > 0.5) {
+        waypoints.push(lastPt.clone());
+      }
       distanceM += seg.length;
       etaS += seg.length / ((seg.speedLimitKmh / 3.6) * 0.85);
     }
-    waypoints.push(new THREE.Vector3(toX, this.heightAt(toX, toZ), toZ));
+    const endSnap = endHit.point.clone();
+    if (!waypoints.length || waypoints[waypoints.length - 1].distanceToSquared(endSnap) > 1.0) {
+      waypoints.push(endSnap);
+    }
 
     const firstSeg = segIds.length ? this.segments.get(segIds[0]) : startHit.segment;
     return {

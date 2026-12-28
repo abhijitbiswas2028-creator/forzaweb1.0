@@ -8,30 +8,37 @@ interface Puff {
 }
 
 /**
- * Pooled VFX manager:
+ * Pooled VFX manager (true zero-GC hot paths):
  * - Tyre smoke, dirt/gravel dust, wet water spray, damage smoke, exhaust flames.
- * - Collision sparks.
- * - Persistent tyre skid-mark ribbon segments.
- * Zero unbounded runtime allocations.
+ * - Collision sparks respecting dynamic ground height.
+ * - Persistent slope-aligned tyre skid-mark ribbon segments.
+ * - Clean GPU buffer disposal incl. InstancedMesh.dispose().
  */
 export class VfxSystem {
   readonly group = new THREE.Group();
   private puffs: Puff[] = [];
+  private puffCursor = 0;
+  private activeMaxPuffs: number;
   private smokeTex: THREE.CanvasTexture;
   private sparks: THREE.Points;
   private sparkVel: THREE.Vector3[] = [];
+  private sparkFloorY = 0;
   private sparkLife = 0;
 
   private skidMesh: THREE.InstancedMesh;
   private skidHead = 0;
   private readonly skidCap = 320;
-  private skidMatrix = new THREE.Matrix4();
-  private skidQuat = new THREE.Quaternion();
-  private skidScale = new THREE.Vector3(0.28, 1, 0.9);
-  private up = new THREE.Vector3(0, 1, 0);
+  private readonly skidMatrix = new THREE.Matrix4();
+  private readonly skidPos = new THREE.Vector3();
+  private readonly skidQuat = new THREE.Quaternion();
+  private readonly skidSlopeQuat = new THREE.Quaternion();
+  private readonly skidScale = new THREE.Vector3(0.28, 1, 0.9);
+  private readonly hideMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  private readonly up = new THREE.Vector3(0, 1, 0);
+  private readonly normScratch = new THREE.Vector3();
 
-  constructor(maxPuffs = 120) {
-    // Soft radial puff texture
+  constructor(maxPuffs = 260) {
+    this.activeMaxPuffs = maxPuffs;
     const c = document.createElement('canvas');
     c.width = c.height = 64;
     const g = c.getContext('2d')!;
@@ -43,7 +50,8 @@ export class VfxSystem {
     g.fillRect(0, 0, 64, 64);
     this.smokeTex = new THREE.CanvasTexture(c);
 
-    for (let i = 0; i < maxPuffs; i++) {
+    const poolCap = Math.max(260, maxPuffs);
+    for (let i = 0; i < poolCap; i++) {
       const mat = new THREE.SpriteMaterial({
         map: this.smokeTex,
         color: '#cccccc',
@@ -57,7 +65,6 @@ export class VfxSystem {
       this.puffs.push({ sprite, life: 0, maxLife: 1, vel: new THREE.Vector3() });
     }
 
-    // Spark burst pool
     const sparkGeo = new THREE.BufferGeometry();
     sparkGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(72 * 3), 3));
     const sparkMat = new THREE.PointsMaterial({ color: '#ffb347', size: 0.14, transparent: true, opacity: 0.95, toneMapped: false });
@@ -67,7 +74,6 @@ export class VfxSystem {
     this.group.add(this.sparks);
     this.sparkVel = Array.from({ length: 72 }, () => new THREE.Vector3());
 
-    // Instanced skid-mark pool (zero GC!)
     const skidGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
     const skidMat = new THREE.MeshBasicMaterial({
       color: '#141418',
@@ -79,14 +85,17 @@ export class VfxSystem {
     });
     this.skidMesh = new THREE.InstancedMesh(skidGeo, skidMat, this.skidCap);
     this.skidMesh.frustumCulled = false;
-    const hideMat = new THREE.Matrix4().makeScale(0, 0, 0);
-    for (let i = 0; i < this.skidCap; i++) this.skidMesh.setMatrixAt(i, hideMat);
+    for (let i = 0; i < this.skidCap; i++) this.skidMesh.setMatrixAt(i, this.hideMatrix);
     this.group.add(this.skidMesh);
   }
 
+  setMaxPuffs(n: number) {
+    this.activeMaxPuffs = Math.max(16, Math.min(this.puffs.length, n));
+  }
+
   emitPuff(at: THREE.Vector3, color: string, size: number, life = 1.0, rise = 0.85) {
-    const p = this.puffs.find((x) => x.life <= 0);
-    if (!p) return;
+    const p = this.puffs[this.puffCursor % this.activeMaxPuffs];
+    this.puffCursor = (this.puffCursor + 1) % this.activeMaxPuffs;
     p.life = life;
     p.maxLife = life;
     p.sprite.position.copy(at);
@@ -98,12 +107,13 @@ export class VfxSystem {
   }
 
   emitExhaustPop(at: THREE.Vector3) {
-    this.emitPuff(at, '#ff7a18', 0.42, 0.14, 0.1);
+    this.emitPuff(at, '#ff7a18', 0.44, 0.14, 0.1);
   }
 
-  emitSparks(at: THREE.Vector3, count = 48) {
+  emitSparks(at: THREE.Vector3, count = 48, floorY?: number) {
     const attr = this.sparks.geometry.attributes.position as THREE.BufferAttribute;
     const n = Math.min(count, this.sparkVel.length);
+    this.sparkFloorY = floorY ?? Math.max(0, at.y - 0.55);
     for (let i = 0; i < this.sparkVel.length; i++) {
       attr.setXYZ(i, at.x, at.y, at.z);
       if (i < n) {
@@ -117,18 +127,23 @@ export class VfxSystem {
     this.sparks.visible = true;
   }
 
-  stampSkid(x: number, y: number, z: number, heading: number, length = 1.1) {
+  stampSkid(x: number, y: number, z: number, heading: number, length = 1.1, surfaceNormal?: THREE.Vector3) {
     this.skidQuat.setFromAxisAngle(this.up, heading);
+    if (surfaceNormal && surfaceNormal.y > 0.2) {
+      this.normScratch.copy(surfaceNormal).normalize();
+      this.skidSlopeQuat.setFromUnitVectors(this.up, this.normScratch);
+      this.skidQuat.premultiply(this.skidSlopeQuat);
+    }
     this.skidScale.set(0.28, 1, Math.max(0.45, length));
-    this.skidMatrix.compose(new THREE.Vector3(x, y + 0.045, z), this.skidQuat, this.skidScale);
+    this.skidPos.set(x, y + 0.045, z);
+    this.skidMatrix.compose(this.skidPos, this.skidQuat, this.skidScale);
     this.skidMesh.setMatrixAt(this.skidHead, this.skidMatrix);
     this.skidMesh.instanceMatrix.needsUpdate = true;
     this.skidHead = (this.skidHead + 1) % this.skidCap;
   }
 
   clearSkids() {
-    const hideMat = new THREE.Matrix4().makeScale(0, 0, 0);
-    for (let i = 0; i < this.skidCap; i++) this.skidMesh.setMatrixAt(i, hideMat);
+    for (let i = 0; i < this.skidCap; i++) this.skidMesh.setMatrixAt(i, this.hideMatrix);
     this.skidMesh.instanceMatrix.needsUpdate = true;
     this.skidHead = 0;
   }
@@ -152,7 +167,12 @@ export class VfxSystem {
       for (let i = 0; i < this.sparkVel.length; i++) {
         const v = this.sparkVel[i];
         v.y -= 15 * dt;
-        attr.setXYZ(i, attr.getX(i) + v.x * dt, Math.max(0.05, attr.getY(i) + v.y * dt), attr.getZ(i) + v.z * dt);
+        attr.setXYZ(
+          i,
+          attr.getX(i) + v.x * dt,
+          Math.max(this.sparkFloorY, attr.getY(i) + v.y * dt),
+          attr.getZ(i) + v.z * dt
+        );
       }
       attr.needsUpdate = true;
       if (this.sparkLife <= 0) this.sparks.visible = false;
@@ -167,5 +187,6 @@ export class VfxSystem {
     (this.sparks.material as THREE.Material).dispose();
     this.skidMesh.geometry.dispose();
     (this.skidMesh.material as THREE.Material).dispose();
+    this.skidMesh.dispose();
   }
 }

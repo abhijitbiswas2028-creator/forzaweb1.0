@@ -37,3 +37,7 @@ Scope: All files in `src/assets/` verified programmatically via binary header/JS
 | `sky.jpg` | 95 kB | Equirectangular PMREM IBL | `SRGBColorSpace` | **PASS** |
 
 *Note: Binary/JSON validity is **PASS**; visual appearance inside a real GPU WebGL2 browser remains **BLOCKED** (see [BROWSER_TEST_REPORT.md](./BROWSER_TEST_REPORT.md)).*
+
+## Milestone 8 Runtime Handling Notes (2026-12-28)
+- All original assets remain untouched (`19` vehicle GLBs, `16` LOD GLBs, `39` env/rim GLBs, `4` world textures, `19` thumbnails, `78/78` manifest bytes & attributions).
+- Updated runtime asset protections without modifying source GLBs: `house3.glb` rural scatter throttled to `14%`, `amggt.glb` `Material.023` RL tire extracted at load time from `body`, `r8.glb` `Material.002` / `tyre_rin` classified correctly, `gt500.glb` `Tread|SideWall` matched, `hasVehicleLod()` falls back to LOD0 for the 11 vehicles lacking `_lod1`/`_lod2`, and `cacheGeneration` + `loadAndRetainModel()` prevent in-flight load leaks after teardown.

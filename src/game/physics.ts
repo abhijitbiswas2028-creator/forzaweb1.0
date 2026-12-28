@@ -82,12 +82,13 @@ export interface VehicleSimBody {
   halfWidth: number;
   halfHeight: number;
   halfLength: number;
+  equilibriumY: number;
   telemetry: VehicleTelemetry;
   health: number; // 0..100
   isPlayer: boolean;
   privateShiftCooldown: number;
   lastVel: THREE.Vector3;
-  lastImpactMs: number;
+  lastImpactTime: number;
   jumpStart: THREE.Vector3 | null;
 }
 
@@ -95,6 +96,7 @@ export interface NpcKinematicBody {
   id: string;
   rigidBody: RAPIER.RigidBody;
   collider: RAPIER.Collider;
+  enabled: boolean;
 }
 
 const clamp = THREE.MathUtils.clamp;
@@ -104,7 +106,12 @@ const AIR_DENSITY = 1.225;
 let rapierInitPromise: Promise<void> | null = null;
 export function ensureRapier(): Promise<void> {
   if (!rapierInitPromise) {
-    rapierInitPromise = RAPIER.init().then(() => undefined);
+    rapierInitPromise = RAPIER.init()
+      .then(() => undefined)
+      .catch((e) => {
+        rapierInitPromise = null; // allow retry on transient WASM fetch failure
+        throw e;
+      });
   }
   return rapierInitPromise;
 }
@@ -141,7 +148,9 @@ export class PhysicsWorld {
   readonly graph: RoadGraph;
   readonly vehicles = new Map<string, VehicleSimBody>();
   readonly npcs = new Map<string, NpcKinematicBody>();
-  private staticHandles: number[] = [];
+  private staticBody: RAPIER.RigidBody | null = null;
+  private disposed = false;
+  private simTime = 0;
   private _lastStepMs = 0;
   wetness = 0; // 0..1 from weather system
   seasonGripMult = 1.0;
@@ -153,12 +162,24 @@ export class PhysicsWorld {
   private readonly _fwd = new THREE.Vector3();
   private readonly _right = new THREE.Vector3();
   private readonly _up = new THREE.Vector3();
+  private readonly _surfNorm = new THREE.Vector3();
   private readonly _worldUp = new THREE.Vector3(0, 1, 0);
   private readonly _q = new THREE.Quaternion();
   private readonly _wheelLocal = new THREE.Vector3();
   private readonly _wheelWorld = new THREE.Vector3();
   private readonly _contactVel = new THREE.Vector3();
-  private readonly _impacts: ImpactEvent[] = [];
+  private readonly _groundPoints: THREE.Vector3[] = [
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+  ];
+  private readonly _surfNormals: THREE.Vector3[] = [
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0, 1, 0),
+  ];
   private _stepSamplesMs: number[] = [];
 
   getStepProfile(): { meanMs: number; maxMs: number; p95Ms: number; sampleCount: number } {
@@ -195,38 +216,58 @@ export class PhysicsWorld {
   }
 
   addStaticColliders(colliders: StaticCollider[]) {
+    // Attach all static environment colliders to ONE shared fixed RigidBody (instead of 2,500+ separate bodies!).
+    if (!this.staticBody) {
+      this.staticBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+    }
     for (const c of colliders) {
-      const desc = RAPIER.RigidBodyDesc.fixed().setTranslation(c.x, c.y, c.z);
-      if (c.ry) {
-        this._q.setFromAxisAngle(this._up.set(0, 1, 0), c.ry);
-        desc.setRotation({ x: this._q.x, y: this._q.y, z: this._q.z, w: this._q.w });
+      if (!Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.z)) continue;
+      let colDesc: RAPIER.ColliderDesc;
+      if (c.r > 0) {
+        if (!Number.isFinite(c.r) || !Number.isFinite(c.hy) || c.hy <= 0.01) continue;
+        colDesc = RAPIER.ColliderDesc.cylinder(Math.max(0.05, c.hy), Math.max(0.05, c.r));
+      } else {
+        if (!Number.isFinite(c.hx) || !Number.isFinite(c.hy) || !Number.isFinite(c.hz)) continue;
+        colDesc = RAPIER.ColliderDesc.cuboid(Math.max(0.08, c.hx), Math.max(0.08, c.hy), Math.max(0.08, c.hz));
       }
-      const rb = this.world.createRigidBody(desc);
-      const colDesc = c.r > 0
-        ? RAPIER.ColliderDesc.cylinder(c.hy, c.r)
-        : RAPIER.ColliderDesc.cuboid(Math.max(0.1, c.hx), Math.max(0.1, c.hy), Math.max(0.1, c.hz));
-      colDesc.setRestitution(0.25).setFriction(0.5);
-      this.world.createCollider(colDesc, rb);
-      this.staticHandles.push(rb.handle);
+      colDesc.setTranslation(c.x, c.y, c.z).setRestitution(0.25).setFriction(0.5);
+      if (c.ry && Number.isFinite(c.ry)) {
+        this._q.setFromAxisAngle(this._worldUp, c.ry);
+        colDesc.setRotation({ x: this._q.x, y: this._q.y, z: this._q.z, w: this._q.w });
+      }
+      this.world.createCollider(colDesc, this.staticBody);
     }
   }
 
   createNpcBody(id: string, hx = 0.95, hy = 0.6, hz = 2.25): NpcKinematicBody {
     this.removeNpcBody(id);
-    const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased());
+    const rb = this.world.createRigidBody(
+      RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(0, -100, 0).setEnabled(false)
+    );
     const col = this.world.createCollider(
       RAPIER.ColliderDesc.cuboid(hx, hy, hz).setRestitution(0.3).setFriction(0.4),
       rb
     );
-    const entry: NpcKinematicBody = { id, rigidBody: rb, collider: col };
+    const entry: NpcKinematicBody = { id, rigidBody: rb, collider: col, enabled: false };
     this.npcs.set(id, entry);
     return entry;
+  }
+
+  setNpcEnabled(id: string, enabled: boolean) {
+    const n = this.npcs.get(id);
+    if (!n || n.enabled === enabled) return;
+    n.enabled = enabled;
+    n.rigidBody.setEnabled(enabled);
   }
 
   setNpcPose(id: string, x: number, y: number, z: number, ry: number) {
     const n = this.npcs.get(id);
     if (!n) return;
-    this._q.setFromAxisAngle(this._up.set(0, 1, 0), ry);
+    if (!n.enabled) {
+      n.enabled = true;
+      n.rigidBody.setEnabled(true);
+    }
+    this._q.setFromAxisAngle(this._worldUp, ry);
     n.rigidBody.setNextKinematicTranslation({ x, y: y + 0.65, z });
     n.rigidBody.setNextKinematicRotation({ x: this._q.x, y: this._q.y, z: this._q.z, w: this._q.w });
   }
@@ -263,10 +304,11 @@ export class PhysicsWorld {
       .setAngularDamping(0.55)
       .setCanSleep(false);
 
+    const safeMass = Number.isFinite(specs.massKg) ? Math.max(400, specs.massKg) : 1400;
     const rb = this.world.createRigidBody(desc);
     if (isPlayer) rb.enableCcd(true);
     const colDesc = RAPIER.ColliderDesc.cuboid(hw, hh, hl)
-      .setMass(specs.massKg)
+      .setMass(safeMass)
       .setRestitution(0.18)
       .setFriction(0.35)
       .setTranslation(0, hh * 0.72, 0);
@@ -279,38 +321,53 @@ export class PhysicsWorld {
       { n: 'RR', c: [-0.8, 0.34, -1.3], r: 0.34 },
     ];
     const wm = wheelMeta.length >= 4 ? wheelMeta : fallbackWheels;
-    const wheels: WheelState[] = wm.slice(0, 4).map((w) => ({
-      localPos: new THREE.Vector3(w.c[0], w.c[1] + 0.08, w.c[2]),
-      worldPos: new THREE.Vector3(),
-      radius: Math.max(0.24, w.r || 0.34),
-      front: w.n.startsWith('F'),
-      compression: 0.04,
-      restCompression: 0.06,
-      groundY: 0,
-      grounded: true,
-      slipRatio: 0,
-      slipAngle: 0,
-      loadN: (specs.massKg * GRAVITY) / 4,
-      spinAngle: 0,
-      spinOmega: 0,
-      surface: 'asphalt',
-    }));
+    const orderRank = (n: string) => (n === 'FL' ? 0 : n === 'FR' ? 1 : n === 'RL' ? 2 : 3);
+    const orderedWm = [...wm.slice(0, 4)].sort((a, b) => orderRank(a.n) - orderRank(b.n));
+    const wheels: WheelState[] = orderedWm.map((w) => {
+      const cx = Array.isArray(w.c) && Number.isFinite(w.c[0]) ? w.c[0] : 0.8;
+      const cy = Array.isArray(w.c) && Number.isFinite(w.c[1]) ? w.c[1] : 0.34;
+      const cz = Array.isArray(w.c) && Number.isFinite(w.c[2]) ? w.c[2] : 1.3;
+      const wr = Number.isFinite(w.r) && w.r > 0.15 ? w.r : 0.34;
+      return {
+        localPos: new THREE.Vector3(cx, cy + 0.08, cz),
+        worldPos: new THREE.Vector3(),
+        radius: Math.max(0.2, wr),
+        front: w.n.startsWith('F'),
+        compression: 0.04,
+        restCompression: (safeMass * GRAVITY * 0.25) / Math.max(1000, specs.springRate),
+        groundY: 0,
+        grounded: true,
+        slipRatio: 0,
+        slipAngle: 0,
+        loadN: (safeMass * GRAVITY) / 4,
+        spinAngle: 0,
+        spinOmega: 0,
+        surface: 'asphalt',
+      };
+    });
+
+    const avgR = wheels.reduce((s, w) => s + w.radius, 0) / 4;
+    const avgLocalY = wheels.reduce((s, w) => s + w.localPos.y, 0) / 4;
+    const restLen = profile.suspensionTravel + 0.28 + clamp(specs.rideHeight, -0.06, 0.08);
+    const restComp = (safeMass * GRAVITY * 0.25) / Math.max(1000, specs.springRate);
+    const equilibriumY = Math.max(0.06, restLen - restComp - avgLocalY + avgR * 0.65);
 
     const sim: VehicleSimBody = {
       id,
       vehicleId,
       rigidBody: rb,
       collider,
-      specs,
+      specs: { ...specs, massKg: safeMass, gearRatios: specs.gearRatios.length ? specs.gearRatios : [3.5, 2.2, 1.5, 1.15, 0.92, 0.78] },
       profile,
       halfWidth: hw,
       halfHeight: hh,
       halfLength: hl,
+      equilibriumY,
       health: 100,
       isPlayer,
       privateShiftCooldown: 0,
       lastVel: new THREE.Vector3(),
-      lastImpactMs: 0,
+      lastImpactTime: -1,
       jumpStart: null,
       telemetry: {
         pos: new THREE.Vector3(),
@@ -350,8 +407,17 @@ export class PhysicsWorld {
   updateVehicleSpecs(id: string, specs: EffectiveSpecs) {
     const v = this.vehicles.get(id);
     if (!v) return;
-    v.specs = specs;
-    v.collider.setMass(specs.massKg);
+    const safeMass = Number.isFinite(specs.massKg) ? Math.max(400, specs.massKg) : v.specs.massKg;
+    const safeRatios = specs.gearRatios.length ? specs.gearRatios : v.specs.gearRatios;
+    v.specs = { ...specs, massKg: safeMass, gearRatios: safeRatios };
+    v.collider.setMass(safeMass);
+    v.telemetry.gear = clamp(v.telemetry.gear, -1, safeRatios.length);
+    const avgR = v.telemetry.wheels.reduce((s, w) => s + w.radius, 0) / 4;
+    const avgLocalY = v.telemetry.wheels.reduce((s, w) => s + w.localPos.y, 0) / 4;
+    const restLen = v.profile.suspensionTravel + 0.28 + clamp(specs.rideHeight, -0.06, 0.08);
+    const restComp = (safeMass * GRAVITY * 0.25) / Math.max(1000, specs.springRate);
+    v.equilibriumY = Math.max(0.06, restLen - restComp - avgLocalY + avgR * 0.65);
+    for (const w of v.telemetry.wheels) w.restCompression = restComp;
   }
 
   removeVehicle(id: string) {
@@ -366,8 +432,8 @@ export class PhysicsWorld {
     const v = this.vehicles.get(id);
     if (!v) return;
     const ground = this.graph.heightAt(x, z);
-    const py = Math.max(y, ground) + 0.14;
-    this._q.setFromAxisAngle(this._up.set(0, 1, 0), heading);
+    const py = Math.max(y, ground) + v.equilibriumY;
+    this._q.setFromAxisAngle(this._worldUp, heading);
     v.rigidBody.setTranslation({ x, y: py, z }, true);
     v.rigidBody.setRotation({ x: this._q.x, y: this._q.y, z: this._q.z, w: this._q.w }, true);
     const vx = Math.sin(heading) * initialSpeed;
@@ -375,31 +441,58 @@ export class PhysicsWorld {
     v.rigidBody.setLinvel({ x: vx, y: 0, z: vz }, true);
     v.rigidBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
     v.rigidBody.resetForces(true);
+    v.rigidBody.resetTorques(true);
     v.lastVel.set(vx, 0, vz);
+    v.lastImpactTime = -1;
+    v.privateShiftCooldown = 0;
     v.jumpStart = null;
-    v.telemetry.pos.set(x, py, z);
-    v.telemetry.prevPos.set(x, py, z);
-    v.telemetry.quat.copy(this._q);
-    v.telemetry.prevQuat.copy(this._q);
-    v.telemetry.vel.set(vx, 0, vz);
-    v.telemetry.heading = heading;
-    v.telemetry.gear = 1;
-    v.telemetry.rpm = v.profile.idleRpm || 900;
-    v.telemetry.steerAngle = 0;
-    v.telemetry.airborne = false;
-    v.telemetry.airTime = 0;
-    v.telemetry.jumpDistance = 0;
+    const t = v.telemetry;
+    t.pos.set(x, py, z);
+    t.prevPos.set(x, py, z);
+    t.quat.copy(this._q);
+    t.prevQuat.copy(this._q);
+    t.vel.set(vx, 0, vz);
+    t.speedMs = Math.abs(initialSpeed);
+    t.forwardSpeedMs = initialSpeed;
+    t.lateralSpeedMs = 0;
+    t.heading = heading;
+    t.yawRate = 0;
+    t.gear = 1;
+    t.rpm = v.profile.idleRpm || 900;
+    t.boost = 0;
+    t.steerAngle = 0;
+    t.pitchOffset = 0;
+    t.rollOffset = 0;
+    t.absActive = false;
+    t.tcsActive = false;
+    t.escActive = false;
+    t.skidIntensity = 0;
+    t.shiftEvent = 0;
+    t.airborne = false;
+    t.airTime = 0;
+    t.jumpDistance = 0;
+    t.lastJumpDistance = 0;
+    for (const w of t.wheels) {
+      w.groundY = ground;
+      w.grounded = true;
+      w.compression = w.restCompression;
+      w.slipRatio = 0;
+      w.slipAngle = 0;
+      w.spinOmega = initialSpeed / w.radius;
+    }
   }
 
   step(
-    dt: number,
+    rawDt: number,
     inputs: Map<string, ControlInput>,
     assists: DrivingAssists,
     lockedIds?: Set<string>,
     onImpact?: (vehId: string, event: ImpactEvent) => void
   ): void {
+    if (this.disposed || !Number.isFinite(rawDt) || rawDt <= 0) return;
+    const dt = Math.min(0.05, rawDt);
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    this._impacts.length = 0;
+    this.simTime += dt;
 
     for (const v of this.vehicles.values()) {
       const inp = inputs.get(v.id) ?? { throttle: 0, brake: 0, steer: 0, handbrake: false };
@@ -410,41 +503,62 @@ export class PhysicsWorld {
     this.world.integrationParameters.dt = dt;
     this.world.step();
 
-    // Sync post-step telemetry & detect real collision impulses.
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // Sync post-step telemetry & detect real collision impulses (horizontal + hard vertical landings).
     for (const v of this.vehicles.values()) {
       const tr = v.rigidBody.translation();
       const rt = v.rigidBody.rotation();
-      const lv = v.rigidBody.linvel();
+      let lv = v.rigidBody.linvel();
       const av = v.rigidBody.angvel();
       const t = v.telemetry;
+
+      // Guard against NaN poisoning from extreme numerical spikes.
+      if (!Number.isFinite(tr.x) || !Number.isFinite(tr.y) || !Number.isFinite(tr.z) || !Number.isFinite(lv.x)) {
+        this.recoverVehicle(v.id);
+        continue;
+      }
 
       t.prevPos.copy(t.pos);
       t.prevQuat.copy(t.quat);
       t.pos.set(tr.x, tr.y, tr.z);
       t.quat.set(rt.x, rt.y, rt.z, rt.w);
+
+      // World boundary containment: reflect ONLY the violating axis and update local vel immediately!
+      let bouncedWall = false;
+      let bx = t.pos.x, bz = t.pos.z, bvx = lv.x, bvz = lv.z;
+      if (Math.abs(bx) > 1140) {
+        bx = clamp(bx, -1140, 1140);
+        bvx = -lv.x * 0.35;
+        bouncedWall = true;
+      }
+      if (Math.abs(bz) > 1140) {
+        bz = clamp(bz, -1140, 1140);
+        bvz = -lv.z * 0.35;
+        bouncedWall = true;
+      }
+      if (bouncedWall) {
+        v.rigidBody.setTranslation({ x: bx, y: t.pos.y, z: bz }, true);
+        v.rigidBody.setLinvel({ x: bvx, y: lv.y, z: bvz }, true);
+        t.pos.set(bx, t.pos.y, bz);
+        lv = { x: bvx, y: lv.y, z: bvz };
+      }
+
       t.vel.set(lv.x, lv.y, lv.z);
       t.speedMs = t.vel.length();
 
-      // World boundary containment (coast/island rim).
-      if (Math.abs(t.pos.x) > 1140 || Math.abs(t.pos.z) > 1140) {
-        const nx = clamp(t.pos.x, -1140, 1140);
-        const nz = clamp(t.pos.z, -1140, 1140);
-        v.rigidBody.setTranslation({ x: nx, y: t.pos.y, z: nz }, true);
-        v.rigidBody.setLinvel({ x: lv.x * -0.35, y: lv.y, z: lv.z * -0.35 }, true);
-        t.pos.set(nx, t.pos.y, nz);
-      }
-
-      // Compute delta-V against expected gravity/drag velocity to detect real Rapier collisions.
+      // Compute horizontal + heavy vertical delta-V against previous velocity using deterministic simTime!
       const dvx = lv.x - v.lastVel.x;
+      const dvy = Math.max(0, lv.y - v.lastVel.y - 1.5);
       const dvz = lv.z - v.lastVel.z;
-      const dv = Math.hypot(dvx, dvz);
-      if (dv > 3.6 && now - v.lastImpactMs > 220) {
-        v.lastImpactMs = now;
+      const dv = Math.hypot(dvx, dvy * 0.75, dvz);
+      if (dv > 3.6 && this.simTime - v.lastImpactTime > 0.22 && !bouncedWall) {
+        v.lastImpactTime = this.simTime;
         const severity = clamp((dv - 3.6) / 28, 0.06, 1.0);
-        const normal = this._v1.set(dvx, 0, dvz).normalize();
-        const contact = this._v2.copy(t.pos).addScaledVector(normal, -v.halfLength * 0.65);
-        contact.y += 0.55;
+        const normal = this._v1.set(dvx, dvy, dvz).normalize();
+        // Clamp impact contact onto actual chassis box instead of projecting side hits outside doors!
+        const localN = this._v3.copy(normal).applyQuaternion(this._q.copy(t.quat).invert());
+        const cx = clamp(-localN.x * v.halfWidth * 1.1, -v.halfWidth, v.halfWidth);
+        const cz = clamp(-localN.z * v.halfLength * 1.1, -v.halfLength, v.halfLength);
+        const contact = this._v2.set(cx, 0.52, cz).applyQuaternion(t.quat).add(t.pos);
         if (v.isPlayer && !assists.cosmeticDamageOnly) {
           v.health = Math.max(0, v.health - severity * 28);
         }
@@ -473,9 +587,9 @@ export class PhysicsWorld {
         w.spinAngle += w.spinOmega * dt;
       }
 
-      // Track Danger Sign air time & jump distance.
+      // Track Danger Sign air time & jump distance (trigger airborne at any speed when all 4 wheels leave ground!).
       const anyGrounded = t.wheels.some((w) => w.grounded);
-      if (!anyGrounded && t.speedMs > 8) {
+      if (!anyGrounded) {
         if (!t.airborne) {
           t.airborne = true;
           t.airTime = 0;
@@ -541,30 +655,32 @@ export class PhysicsWorld {
     const steerRate = inp.steer !== 0 ? 7.5 : 10.5;
     t.steerAngle += (steerTarget - t.steerAngle) * (1 - Math.exp(-steerRate * dt));
 
-    // Gearbox (Automatic or Manual).
+    // Gearbox (Automatic or Manual — ALWAYS automatic for AI rivals so they never lock in 1st gear!).
     v.privateShiftCooldown = Math.max(0, v.privateShiftCooldown - dt);
     const ratios = v.specs.gearRatios;
-    const wheelR = t.wheels[0]?.radius ?? 0.34;
+    // Use rear wheel radius on RWD/AWD staggered fitments for accurate engine RPM!
+    const wheelR = (prof.drivetrain === 'FWD' ? t.wheels[0]?.radius : t.wheels[2]?.radius) ?? 0.34;
     const speedRpm = (gearIdx: number) => {
       const r = gearIdx > 0 ? ratios[gearIdx - 1] * v.specs.finalDrive : ratios[0] * v.specs.finalDrive;
       return (Math.abs(vf) / Math.max(0.25, wheelR)) * (60 / (Math.PI * 2)) * r;
     };
 
-    if (assists.transmission === 'manual' && !locked) {
+    const isManual = v.isPlayer && assists.transmission === 'manual';
+    if (isManual && !locked) {
       if (inp.shiftUp && v.privateShiftCooldown <= 0 && t.gear < ratios.length) {
-        t.gear = t.gear <= 0 ? 1 : t.gear + 1;
+        t.gear = t.gear + 1; // supports -1 -> 0 (N) -> 1 -> ...
         t.shiftEvent = 0.16;
         v.privateShiftCooldown = 0.2;
       }
       if (inp.shiftDown && v.privateShiftCooldown <= 0 && t.gear > -1) {
-        t.gear = t.gear === 1 ? -1 : t.gear - 1;
+        t.gear = t.gear - 1;
         t.shiftEvent = 0.14;
         v.privateShiftCooldown = 0.2;
       }
     } else if (!locked) {
       if (inp.brake > 0.2 && vf < 0.8 && inp.throttle < 0.1) {
         t.gear = -1;
-      } else if (t.gear <= 0 && (inp.throttle > 0.1 || vf > 0.5)) {
+      } else if (t.gear <= 0 && inp.throttle > 0.1 && vf > -1.0) {
         t.gear = 1;
       } else if (t.gear > 0 && v.privateShiftCooldown <= 0) {
         const curRpm = speedRpm(t.gear);
@@ -580,7 +696,7 @@ export class PhysicsWorld {
     }
 
     const activeRatio = t.gear > 0 ? ratios[t.gear - 1] * v.specs.finalDrive : ratios[0] * v.specs.finalDrive * 1.1;
-    const rawRpm = locked
+    const rawRpm = locked || t.gear === 0
       ? (prof.idleRpm || 900) + inp.throttle * (prof.redlineRpm * 0.72 - (prof.idleRpm || 900))
       : Math.max(prof.idleRpm || 900, speedRpm(Math.max(1, Math.abs(t.gear))) + (inp.throttle > 0 && Math.abs(vf) < 4 ? inp.throttle * 1800 : 0));
     t.rpm += (Math.min(prof.redlineRpm, rawRpm) - t.rpm) * (1 - Math.exp(-12 * dt));
@@ -610,7 +726,6 @@ export class PhysicsWorld {
     const restLen = prof.suspensionTravel + 0.28 + clamp(v.specs.rideHeight, -0.06, 0.08);
     const compressions: number[] = [0, 0, 0, 0];
     const normalLoads: number[] = [0, 0, 0, 0];
-    const groundPoints: THREE.Vector3[] = [];
     let groundedCount = 0;
     let dominantSurface: SurfaceType = 'asphalt';
     let maxSkid = 0;
@@ -619,12 +734,14 @@ export class PhysicsWorld {
 
     // Real clutch engagement slip during launch/gear changes so torque transfers smoothly.
     const clutchFactor = t.shiftEvent > 0.08 ? 0.35 : Math.abs(vf) < 3.5 && inp.throttle > 0.1 ? 0.85 : 1.0;
-    const totalDriveTorque = locked
+    const topSpeedMs = v.specs.topSpeedKmh / 3.6;
+    const speedFade = clamp((topSpeedMs + 4 - vf) / 6, 0, 1);
+    const totalDriveTorque = locked || t.gear === 0
       ? 0
-      : t.gear > 0 && inp.throttle > 0 && vf < v.specs.topSpeedKmh / 3.6 + 2
-        ? engineTorque * activeRatio * inp.throttle * 0.92 * clutchFactor
-        : t.gear < 0 && inp.brake > 0 && vf > -14
-          ? -engineTorque * activeRatio * inp.brake * 0.42
+      : t.gear > 0 && inp.throttle > 0 && vf > -1.0
+        ? engineTorque * activeRatio * inp.throttle * 0.92 * clutchFactor * speedFade
+        : t.gear < 0 && (isManual ? inp.throttle > 0 : inp.brake > 0) && vf > -14
+          ? -engineTorque * activeRatio * (isManual ? inp.throttle : inp.brake) * 0.42
           : 0;
 
     // First pass: sample ground height & compute spring-damper compression for all 4 wheels.
@@ -639,7 +756,12 @@ export class PhysicsWorld {
       w.restCompression = (mass * GRAVITY * 0.25) / Math.max(1000, v.specs.springRate);
       const wheelBottomDist = this._wheelWorld.y - sample.y - w.radius * 0.65;
       const comp = restLen - wheelBottomDist;
-      groundPoints.push(new THREE.Vector3(this._wheelWorld.x, sample.y, this._wheelWorld.z));
+      this._groundPoints[i].set(this._wheelWorld.x, sample.y, this._wheelWorld.z);
+      if (sample.road) {
+        this._surfNormals[i].copy(sample.road.normal);
+      } else {
+        this._surfNormals[i].set(0, 1, 0);
+      }
       w.surface = sample.surface;
 
       if (comp > 0) {
@@ -650,7 +772,6 @@ export class PhysicsWorld {
         const compVel = -(velAtPt.x * up.x + velAtPt.y * up.y + velAtPt.z * up.z);
         const springF = compressions[i] * v.specs.springRate;
         const damperF = compVel * v.specs.damping;
-        // Safety cap prevents launch explosions on extreme landings.
         normalLoads[i] = clamp(springF + damperF, 0, mass * GRAVITY * 2.8);
         w.compression = compressions[i];
         dominantSurface = sample.surface;
@@ -661,19 +782,24 @@ export class PhysicsWorld {
       }
     }
 
-    // Anti-roll bars balance left/right suspension loads per axle!
-    const arbFront = (compressions[0] - compressions[1]) * 18000 * v.specs.antiRollFront;
-    const arbRear = (compressions[2] - compressions[3]) * 18000 * v.specs.antiRollRear;
+    // Anti-roll bars balance left/right suspension loads per axle WITHOUT injecting net upward force!
+    const maxCornerLoad = mass * GRAVITY * 2.8;
     if (t.wheels[0].grounded && t.wheels[1].grounded) {
-      normalLoads[0] = Math.max(0, normalLoads[0] + arbFront);
-      normalLoads[1] = Math.max(0, normalLoads[1] - arbFront);
+      const rawArbF = (compressions[0] - compressions[1]) * 18000 * v.specs.antiRollFront;
+      const arbF = clamp(rawArbF, -normalLoads[0], normalLoads[1]);
+      const clampedF = clamp(arbF, -(maxCornerLoad - normalLoads[1]), maxCornerLoad - normalLoads[0]);
+      normalLoads[0] += clampedF;
+      normalLoads[1] -= clampedF;
     }
     if (t.wheels[2].grounded && t.wheels[3].grounded) {
-      normalLoads[2] = Math.max(0, normalLoads[2] + arbRear);
-      normalLoads[3] = Math.max(0, normalLoads[3] - arbRear);
+      const rawArbR = (compressions[2] - compressions[3]) * 18000 * v.specs.antiRollRear;
+      const arbR = clamp(rawArbR, -normalLoads[2], normalLoads[3]);
+      const clampedR = clamp(arbR, -(maxCornerLoad - normalLoads[3]), maxCornerLoad - normalLoads[2]);
+      normalLoads[2] += clampedR;
+      normalLoads[3] -= clampedR;
     }
 
-    // Second pass: apply suspension + tyre lateral/longitudinal forces at each wheel contact.
+    // Second pass: apply suspension + slope-tangent tyre forces at each wheel contact.
     const driveSplitFront = prof.drivetrain === 'FWD' ? 1 : prof.drivetrain === 'RWD' ? 0 : prof.awdFrontBias;
     const maxBrakeForce = mass * GRAVITY * 1.45 * v.specs.brakingPower;
 
@@ -682,8 +808,8 @@ export class PhysicsWorld {
       w.loadN = normalLoads[i];
       if (!w.grounded || normalLoads[i] <= 1) continue;
 
-      const gp = groundPoints[i];
-      // Suspension force slightly closer to CoG height to avoid excessive body-roll flips.
+      const gp = this._groundPoints[i];
+      const sn = this._surfNormals[i];
       const applyPt = { x: w.worldPos.x, y: tr.y + v.halfHeight * 0.25, z: w.worldPos.z };
       rb.addForceAtPoint(
         { x: up.x * normalLoads[i], y: up.y * normalLoads[i], z: up.z * normalLoads[i] },
@@ -691,19 +817,32 @@ export class PhysicsWorld {
         true
       );
 
-      // Compute wheel heading axes.
+      // Compute slope-tangent wheel heading axes (full 3D unit vectors so uphill/downhill force never shrinks!).
       const steer = w.front ? t.steerAngle : 0;
       const cosS = Math.cos(steer);
       const sinS = Math.sin(steer);
-      const wfX = fwd.x * cosS + left.x * sinS;
-      const wfZ = fwd.z * cosS + left.z * sinS;
-      const wlX = left.x * cosS - fwd.x * sinS;
-      const wlZ = left.z * cosS - fwd.z * sinS;
+      this._surfNorm.copy(sn);
+      // Forward tangent projected onto surface plane.
+      let wfX = fwd.x * cosS + left.x * sinS;
+      let wfY = fwd.y * cosS + left.y * sinS;
+      let wfZ = fwd.z * cosS + left.z * sinS;
+      const dotFN = wfX * sn.x + wfY * sn.y + wfZ * sn.z;
+      wfX -= sn.x * dotFN; wfY -= sn.y * dotFN; wfZ -= sn.z * dotFN;
+      const wfLen = Math.hypot(wfX, wfY, wfZ) || 1;
+      wfX /= wfLen; wfY /= wfLen; wfZ /= wfLen;
+
+      let wlX = left.x * cosS - fwd.x * sinS;
+      let wlY = left.y * cosS - fwd.y * sinS;
+      let wlZ = left.z * cosS - fwd.z * sinS;
+      const dotLN = wlX * sn.x + wlY * sn.y + wlZ * sn.z;
+      wlX -= sn.x * dotLN; wlY -= sn.y * dotLN; wlZ -= sn.z * dotLN;
+      const wlLen = Math.hypot(wlX, wlY, wlZ) || 1;
+      wlX /= wlLen; wlY /= wlLen; wlZ /= wlLen;
 
       const ptV = rb.velocityAtPoint({ x: w.worldPos.x, y: w.worldPos.y, z: w.worldPos.z });
       this._contactVel.set(ptV.x, ptV.y, ptV.z);
-      const vLong = this._contactVel.x * wfX + this._contactVel.z * wfZ;
-      const vLat = this._contactVel.x * wlX + this._contactVel.z * wlZ;
+      const vLong = this._contactVel.x * wfX + this._contactVel.y * wfY + this._contactVel.z * wfZ;
+      const vLat = this._contactVel.x * wlX + this._contactVel.y * wlY + this._contactVel.z * wlZ;
 
       // Effective surface friction (blends wet asphalt, off-road rating, season ice/snow).
       let baseMu = ROAD_SURFACE_FRICTION[w.surface];
@@ -721,7 +860,6 @@ export class PhysicsWorld {
       const axleShare = w.front ? driveSplitFront : 1 - driveSplitFront;
       const peerIdx = i % 2 === 0 ? i + 1 : i - 1;
       const axleLoadSum = Math.max(1, normalLoads[i] + normalLoads[peerIdx]);
-      // LSD transfers extra torque toward the heavier-loaded/higher-grip wheel proportional to diffLock!
       const openShare = 0.5;
       const lockedShare = normalLoads[i] / axleLoadSum;
       const wheelDiffShare = openShare + (lockedShare - openShare) * v.specs.diffLock;
@@ -732,17 +870,22 @@ export class PhysicsWorld {
         fLong -= Math.sign(vLong) * (160 + 0.45 * vLong * vLong * 0.1);
       }
 
-      // Service brakes with balance & optional ABS.
+      // Service brakes with balance & optional ABS (works in BOTH forward and reverse!).
       if (locked) {
         fLong = -clamp(vLong * mass * 4, -maxGripN, maxGripN);
-      } else if (inp.brake > 0 && vLong > 0.6) {
+      } else {
         const brakeShare = w.front ? v.specs.brakeBalance * 0.5 : (1 - v.specs.brakeBalance) * 0.5;
-        let bf = inp.brake * maxBrakeForce * brakeShare;
-        if (assists.abs && bf > maxGripN * 0.92) {
-          bf = maxGripN * 0.92;
-          absTrig = true;
+        const brakingFwd = inp.brake > 0 && vLong > 0.6;
+        const brakingRev = (isManual ? inp.brake > 0 : inp.throttle > 0) && vLong < -0.6;
+        if (brakingFwd || brakingRev) {
+          const pedal = brakingFwd ? inp.brake : isManual ? inp.brake : inp.throttle;
+          let bf = pedal * maxBrakeForce * brakeShare;
+          if (assists.abs && bf > maxGripN * 0.92) {
+            bf = maxGripN * 0.92;
+            absTrig = true;
+          }
+          fLong += brakingFwd ? -bf : bf;
         }
-        fLong -= bf;
       }
 
       // Handbrake locks rear wheels strongly for drifting!
@@ -763,7 +906,6 @@ export class PhysicsWorld {
       w.slipAngle = slipAngle;
       w.slipRatio = maxGripN > 1 ? fLong / maxGripN : 0;
 
-      // Extra low-speed lateral damping so parked car doesn't skate sideways.
       const latStiff = Math.abs(vLong) < 2.5 ? 11.0 : w.front ? 6.8 : 6.4 + v.specs.diffLock * 1.2;
       let fLat = -pacejka(slipAngle, latStiff, 1.0) * maxGripN * latScale;
       if (Math.abs(vLong) < 1.2) {
@@ -782,8 +924,9 @@ export class PhysicsWorld {
       }
 
       const fx = wfX * fLong + wlX * fLat;
+      const fy = wfY * fLong + wlY * fLat;
       const fzW = wfZ * fLong + wlZ * fLat;
-      rb.addForceAtPoint({ x: fx, y: 0, z: fzW }, applyPt, true);
+      rb.addForceAtPoint({ x: fx, y: fy, z: fzW }, applyPt, true);
     }
 
     // ESC (Electronic Stability Control): gently damps excessive unintended yaw spin!
@@ -797,20 +940,26 @@ export class PhysicsWorld {
       }
     }
 
-    // Upright chassis restoring torque (prevents frustrating unrecoverable turtle flips while keeping real roll/pitch feel!).
+    // Upright chassis restoring torque with upside-down singularity recovery!
     if (groundedCount >= 1 || up.y < 0.85) {
       const restore = up.y < 0.35 ? 18 : 6.5;
-      this._v3.crossVectors(up, this._worldUp);
-      const torqueX = this._v3.x * mass * restore;
-      const torqueZ = this._v3.z * mass * restore;
-      rb.addTorque({ x: torqueX - av.x * mass * 1.8, y: -av.y * mass * 0.25, z: torqueZ - av.z * mass * 2.1 }, true);
+      if (up.y < -0.95) {
+        // Dead upside down: cross(up, worldUp) == 0, so nudge gently along local roll axis!
+        rb.addTorque({ x: 0, y: 0, z: mass * restore * 0.6 }, true);
+      } else {
+        this._v3.crossVectors(up, this._worldUp);
+        const torqueX = this._v3.x * mass * restore;
+        const torqueZ = this._v3.z * mass * restore;
+        rb.addTorque({ x: torqueX - av.x * mass * 1.8, y: -av.y * mass * 0.12, z: torqueZ - av.z * mass * 2.1 }, true);
+      }
     }
 
-    // Safety ground-floor prevention so car body never sinks below terrain or elevated bridge deck.
+    // Safety ground-floor prevention (below slammed ride-height equilibrium so low supercars never fight the clamp!).
     const centerSample = this.graph.heightAndSurfaceAt(tr.x, tr.z);
-    if (tr.y < centerSample.y + 0.08) {
-      rb.setTranslation({ x: tr.x, y: centerSample.y + 0.12, z: tr.z }, true);
-      if (lv.y < 0) rb.setLinvel({ x: lv.x, y: Math.max(0, -lv.y * 0.15), z: lv.z }, true);
+    const minCenterY = centerSample.y + 0.02;
+    if (tr.y < minCenterY) {
+      rb.setTranslation({ x: tr.x, y: minCenterY + 0.02, z: tr.z }, true);
+      if (lv.y < 0) rb.setLinvel({ x: lv.x, y: Math.max(0, -lv.y * 0.12), z: lv.z }, true);
     }
 
     t.surface = dominantSurface;
@@ -818,14 +967,16 @@ export class PhysicsWorld {
     t.tcsActive = tcsTrig;
     t.escActive = escTrig;
     t.skidIntensity = inp.handbrake && speed > 5 ? Math.max(0.7, maxSkid) : maxSkid;
-    t.pitchOffset = clamp(-inp.throttle * 0.018 + inp.brake * 0.025, -0.04, 0.04);
-    t.rollOffset = clamp(av.y * vf * 0.0018, -0.055, 0.055);
+    t.pitchOffset = clamp(-inp.throttle * 0.014 + inp.brake * 0.02, -0.032, 0.032);
+    t.rollOffset = clamp(av.y * vf * 0.0014, -0.045, 0.045);
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
     this.vehicles.clear();
     this.npcs.clear();
-    this.staticHandles.length = 0;
+    this.staticBody = null;
     this.world.free();
   }
 }

@@ -243,48 +243,82 @@ export function computeEffectiveSpecs(
   custom?: Pick<CustomConfig, 'upgrades' | 'tuning'>
 ): EffectiveSpecs {
   const prof = VEHICLE_PROFILES[id] ?? VEHICLE_PROFILES.c4s;
-  const u: UpgradeLevels = custom?.upgrades ?? {
+  const rawU: UpgradeLevels = custom?.upgrades ?? {
     engine: 0, turbo: 0, intake: 0, exhaust: 0, transmission: 0,
     differential: 0, suspension: 0, brakes: 0, tyres: 0, weight: 0, aero: 0,
   };
-  const t: TuningConfig = custom?.tuning ?? {
+  const cl = (v: number, lo: number, hi: number) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
+  const isEv = prof.engine === 'EV';
+  const u: UpgradeLevels = {
+    engine: Math.round(cl(rawU.engine, 0, 3)),
+    turbo: isEv ? 0 : Math.round(cl(rawU.turbo, 0, 3)),
+    intake: isEv ? 0 : Math.round(cl(rawU.intake, 0, 3)),
+    exhaust: isEv ? 0 : Math.round(cl(rawU.exhaust, 0, 3)),
+    transmission: Math.round(cl(rawU.transmission, 0, 3)),
+    differential: Math.round(cl(rawU.differential, 0, 3)),
+    suspension: Math.round(cl(rawU.suspension, 0, 3)),
+    brakes: Math.round(cl(rawU.brakes, 0, 3)),
+    tyres: Math.round(cl(rawU.tyres, 0, 3)),
+    weight: Math.round(cl(rawU.weight, 0, 3)),
+    aero: Math.round(cl(rawU.aero, 0, 3)),
+  };
+  const rawT: TuningConfig = custom?.tuning ?? {
     tyrePressureFront: 32, tyrePressureRear: 32, finalDrive: prof.finalDrive,
     camberFront: -1.0, camberRear: -0.8, toeFront: 0,
     springStiffness: 1, damping: 1, rideHeight: 0,
     antiRollFront: 1, antiRollRear: 1, brakeBalance: 0.6, diffLock: 0.35, downforce: 0.4,
   };
+  const t: TuningConfig = {
+    tyrePressureFront: cl(rawT.tyrePressureFront, 22, 44),
+    tyrePressureRear: cl(rawT.tyrePressureRear, 22, 44),
+    finalDrive: cl(rawT.finalDrive || prof.finalDrive, 2.5, 5.5),
+    camberFront: cl(rawT.camberFront, -4.0, 0),
+    camberRear: cl(rawT.camberRear, -4.0, 0),
+    toeFront: cl(rawT.toeFront, -1, 1),
+    springStiffness: cl(rawT.springStiffness, 0.6, 1.6),
+    damping: cl(rawT.damping, 0.6, 1.6),
+    rideHeight: cl(rawT.rideHeight, -0.06, 0.08),
+    antiRollFront: cl(rawT.antiRollFront, 0.5, 1.5),
+    antiRollRear: cl(rawT.antiRollRear, 0.5, 1.5),
+    brakeBalance: cl(rawT.brakeBalance, 0.35, 0.75),
+    diffLock: cl(rawT.diffLock, 0, 1),
+    downforce: cl(rawT.downforce, 0, 1),
+  };
+
+  const safeBaseTop = Number.isFinite(baseTopKmh) && baseTopKmh > 60 ? baseTopKmh : 240;
+  const safeBaseOff = cl(baseOffroad, 0, 1);
 
   const powerMult = 1 + u.engine * 0.08 + u.turbo * 0.11 + u.intake * 0.035 + u.exhaust * 0.04;
-  const massKg = Math.round(prof.massKg * (1 - u.weight * 0.055));
+  const massKg = Math.max(400, Math.round(prof.massKg * (1 - u.weight * 0.055)));
   const powerHp = Math.round(prof.powerHp * powerMult);
   const torqueNm = Math.round(prof.torqueNm * (1 + u.engine * 0.07 + u.turbo * 0.12 + u.exhaust * 0.035));
-  const boostBar = prof.induction === 'NA' || prof.induction === 'Electric'
+  const boostBar = prof.induction === 'NA' || isEv
     ? (u.turbo > 0 ? 0.4 + u.turbo * 0.35 : 0)
     : 0.7 + u.turbo * 0.35;
 
-  // Tyre grip includes upgrade + mild camber & optimal pressure (~30-34 psi) tuning.
-  const pressPenalty = (Math.abs(t.tyrePressureFront - 31) + Math.abs(t.tyrePressureRear - 31)) * 0.004;
+  // Tyre grip includes upgrade + mild camber & optimal pressure (~32 psi) tuning.
+  const pressPenalty = (Math.abs(t.tyrePressureFront - 32) + Math.abs(t.tyrePressureRear - 32)) * 0.004;
   const camberBonus = Math.min(0.06, Math.max(0, -(t.camberFront + t.camberRear) * 0.01));
   const gripMu = Math.max(0.7, prof.baseGrip * (1 + u.tyres * 0.075) + camberBonus - pressPenalty);
 
-  const aeroDrag = prof.dragCoeff * (1 + u.aero * 0.035 * (0.4 + t.downforce * 0.8));
+  // Aero drag scales with both downforce slider and upgrade tier so extra downforce carries real drag cost.
+  const aeroDrag = prof.dragCoeff * (1 + (u.aero * 0.04 + Math.max(0, t.downforce - 0.4) * 0.06));
   const aeroDownforce = (prof.downforceCoeff + u.aero * 0.25) * (0.55 + t.downforce * 0.9);
   const brakingPower = 1.0 + u.brakes * 0.12;
-  const offroadRating = Math.min(1, baseOffroad + (u.suspension >= 2 ? 0.08 : 0) + (t.rideHeight > 0.02 ? 0.1 : 0));
+  const offroadRating = Math.min(1, safeBaseOff + (u.suspension >= 2 ? 0.08 : 0) + (t.rideHeight > 0.02 ? 0.1 : 0));
 
   // Derive realistic top speed from aerodynamic power balance vs gearing.
   const powerWatts = powerHp * 745.7;
-  const aeroTopMs = Math.cbrt((powerWatts * 0.88) / (0.5 * 1.225 * aeroDrag * prof.frontalArea));
-  const topRatio = prof.gearRatios[prof.gearRatios.length - 1] * (t.finalDrive || prof.finalDrive);
-  const gearFactor = Math.min(1.22, prof.finalDrive / Math.max(2.5, t.finalDrive || prof.finalDrive));
-  const rawTopKmh = Math.min(aeroTopMs * 3.6, baseTopKmh * Math.pow(powerMult, 0.36) * (0.94 + gearFactor * 0.08) * (topRatio > 0 ? 1 : 1));
+  const aeroTopMs = Math.cbrt((powerWatts * 0.88) / Math.max(0.05, 0.5 * 1.225 * aeroDrag * prof.frontalArea));
+  const gearFactor = Math.min(1.22, prof.finalDrive / Math.max(2.5, t.finalDrive));
+  const rawTopKmh = Math.min(aeroTopMs * 3.6, safeBaseTop * Math.pow(powerMult, 0.36) * (0.94 + gearFactor * 0.08));
   const topSpeedKmh = Math.round(Math.max(105, Math.min(485, rawTopKmh)));
 
   // Approximate 0-100 km/h from power/weight, grip & drivetrain.
   const launchGrip = prof.drivetrain === 'AWD' ? 1.22 : prof.drivetrain === 'RWD' ? 1.0 : 0.86;
-  const pwRatio = powerHp / (massKg / 1000);
+  const pwRatio = powerHp / Math.max(0.4, massKg / 1000);
   const shiftBonus = 1 - u.transmission * 0.04;
-  const zeroToHundredS = Number(Math.max(1.7, Math.min(14, (1320 / (pwRatio * launchGrip * Math.sqrt(gripMu))) * shiftBonus)).toFixed(1));
+  const zeroToHundredS = Number(Math.max(1.7, Math.min(14, (1320 / Math.max(1, pwRatio * launchGrip * Math.sqrt(gripMu))) * shiftBonus)).toFixed(1));
 
   // Compute Forza-inspired PI (100..999).
   const speedScore = topSpeedKmh * 1.02;
@@ -310,10 +344,10 @@ export function computeEffectiveSpecs(
     antiRollRear: t.antiRollRear,
     brakeBalance: t.brakeBalance,
     diffLock: Math.min(1, t.diffLock + u.differential * 0.08),
-    finalDrive: t.finalDrive || prof.finalDrive,
+    finalDrive: t.finalDrive,
     gearRatios: u.transmission >= 2
-      ? prof.gearRatios.map((r, i) => (i === 0 ? r * 1.02 : r * (1 + (i - 1) * 0.015)))
-      : prof.gearRatios,
+      ? prof.gearRatios.map((r, i) => (i === 0 ? r * 1.02 : r * (1 + u.transmission * 0.012)))
+      : [...prof.gearRatios],
     pi,
     piClass: piToClass(pi),
     boostBar,

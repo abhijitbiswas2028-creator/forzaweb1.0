@@ -3,16 +3,17 @@ import type { AudioSettings, EngineLayout, InductionType, SurfaceType, WeatherTy
 /**
  * Multi-layered procedural Web Audio automotive sound engine (zero copyrighted samples):
  * - Engine pitch & harmonic voicing per layout (I4, I6, H6, V6, V8, V10, V12, W16, EV).
- * - Forced-induction turbo whistle / supercharger whine / BOV chirp.
+ * - Forced-induction turbo whistle / supercharger whine / BOV chirp on throttle lift / upshift.
  * - Exhaust backfire crackle on gear shift.
- * - Surface-dependent road/tyre noise (asphalt, gravel, dirt, grass, snow, wet spray).
- * - Wind rush, rain patter, thunder rumble.
- * - Event SFX (countdown beeps, checkpoint chime, finish chord, speed-trap shutter, impact thud).
- * - Original toggleable synthwave/ambient music sequencer.
- * - Clean dispose() releasing AudioContext & nodes.
+ * - Surface- & wetness-dependent road/tyre spray noise.
+ * - Wind rush, rain patter, full-length 3s thunder buffer.
+ * - Car proximity blind-spot radar cue (accessibility feature).
+ * - Master DynamicsCompressorNode limiter preventing clipping.
+ * - Complete stop + disconnect cleanup on dispose().
  */
 export class AudioEngine {
   private ctx: AudioContext | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
   private engineGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
@@ -21,6 +22,7 @@ export class AudioEngine {
 
   private osc: OscillatorNode[] = [];
   private oscGains: GainNode[] = [];
+  private loopSources: AudioBufferSourceNode[] = [];
   private engineFilter: BiquadFilterNode | null = null;
   private boostOsc: OscillatorNode | null = null;
   private boostGain: GainNode | null = null;
@@ -33,6 +35,9 @@ export class AudioEngine {
   private musicTimer: ReturnType<typeof setInterval> | null = null;
   private sfxTimers = new Set<ReturnType<typeof setTimeout>>();
   private musicStep = 0;
+  private lastImpactAt = 0;
+  private lastProxCueAt = 0;
+  private prevBoost = 0;
 
   settings: AudioSettings = {
     master: 0.6,
@@ -48,11 +53,20 @@ export class AudioEngine {
 
   start() {
     if (this.ctx) {
-      if (this.ctx.state === 'suspended') void this.ctx.resume();
+      if (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted') {
+        void this.ctx.resume();
+      }
       return;
     }
     if (typeof AudioContext === 'undefined') return;
     const ctx = (this.ctx = new AudioContext());
+
+    this.compressor = ctx.createDynamicsCompressor();
+    this.compressor.threshold.value = -10;
+    this.compressor.knee.value = 18;
+    this.compressor.ratio.value = 6;
+    this.compressor.attack.value = 0.005;
+    this.compressor.release.value = 0.12;
 
     this.masterGain = ctx.createGain();
     this.engineGain = ctx.createGain();
@@ -64,15 +78,14 @@ export class AudioEngine {
     this.sfxGain.connect(this.masterGain);
     this.ambienceGain.connect(this.masterGain);
     this.musicGain.connect(this.masterGain);
-    this.masterGain.connect(ctx.destination);
+    this.masterGain.connect(this.compressor).connect(ctx.destination);
 
-    // Noise buffer shared across skid, road, wind, rain, thunder, impacts.
-    const len = ctx.sampleRate * 2;
+    // 3.0s noise buffer so full 2.7s thunder rumble never truncates!
+    const len = ctx.sampleRate * 3;
     this.noiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = this.noiseBuffer.getChannelData(0);
     for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
 
-    // 4-oscillator engine voice bank.
     this.engineFilter = ctx.createBiquadFilter();
     this.engineFilter.type = 'lowpass';
     this.engineFilter.Q.value = 1.4;
@@ -94,7 +107,6 @@ export class AudioEngine {
       this.oscGains.push(g);
     }
 
-    // Forced-induction turbo / supercharger / EV whine layer.
     this.boostOsc = ctx.createOscillator();
     this.boostOsc.type = 'sine';
     this.boostGain = ctx.createGain();
@@ -114,6 +126,7 @@ export class AudioEngine {
       g.gain.value = 0;
       src.connect(f).connect(g).connect(dest);
       src.start();
+      this.loopSources.push(src);
       return { f, g };
     };
 
@@ -126,6 +139,16 @@ export class AudioEngine {
 
     this.applySettings(this.settings);
     this.startMusicSequencer();
+  }
+
+  suspend() {
+    if (this.ctx && this.ctx.state === 'running') void this.ctx.suspend();
+  }
+
+  resume() {
+    if (this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
+      void this.ctx.resume();
+    }
   }
 
   setEngineProfile(layout: EngineLayout, induction: InductionType) {
@@ -152,12 +175,12 @@ export class AudioEngine {
     boost: number,
     surface: SurfaceType,
     weather: WeatherType,
-    active: boolean
+    active: boolean,
+    wetness = 0
   ) {
     if (!this.ctx || !this.engineFilter || !this.osc.length) return;
     const t = this.ctx.currentTime;
 
-    // Engine voicing ratios differ distinctly by cylinder count / EV!
     const pitchMult =
       this.layout === 'W16' ? 0.028 :
       this.layout === 'V12' ? 0.026 :
@@ -181,7 +204,6 @@ export class AudioEngine {
     );
     this.oscGains[0].gain.setTargetAtTime(active ? (this.layout === 'EV' ? 0.04 + throttle * 0.08 : 0.14 + throttle * 0.16) : 0, t, 0.06);
 
-    // Forced induction whine
     const hasWhine = this.induction === 'Turbo' || this.induction === 'TwinTurbo' || this.induction === 'Supercharged' || this.layout === 'EV';
     if (this.boostOsc && this.boostGain) {
       const bf = this.layout === 'EV' ? 260 + speedMs * 24 : this.induction === 'Supercharged' ? 480 + rpm * 0.14 : 900 + boost * 1600;
@@ -189,25 +211,59 @@ export class AudioEngine {
       this.boostGain.gain.setTargetAtTime(active && hasWhine ? Math.max(0, (this.layout === 'EV' ? speedMs / 80 : boost) * 0.065) : 0, t, 0.08);
     }
 
-    // Tyre skid
+    // Authentic Turbo Blow-Off Valve (BOV) chirp on sudden throttle lift after high boost!
+    if (active && (this.induction === 'Turbo' || this.induction === 'TwinTurbo') && this.prevBoost > 0.55 && throttle < 0.12 && boost < this.prevBoost - 0.08) {
+      this.playBovChirp();
+    }
+    this.prevBoost = boost;
+
     this.skidGain?.gain.setTargetAtTime(active ? Math.min(0.28, skid * 0.35) : 0, t, 0.04);
 
-    // Surface road noise
-    const roughFreq = surface === 'gravel' || surface === 'dirt' ? 680 : surface === 'snow' ? 420 : surface === 'wet_asphalt' ? 1100 : 280;
+    // Surface + wetness road spray noise!
+    const effSurface: SurfaceType = surface === 'asphalt' && wetness > 0.35 ? 'wet_asphalt' : surface;
+    const roughFreq = effSurface === 'gravel' || effSurface === 'dirt' ? 680 : effSurface === 'snow' ? 420 : effSurface === 'wet_asphalt' ? 1150 : 280;
     this.roadFilter?.frequency.setTargetAtTime(roughFreq, t, 0.1);
-    const roadVol = active ? Math.min(0.22, (speedMs / 65) * (surface === 'gravel' || surface === 'dirt' ? 0.2 : 0.09)) : 0;
-    this.roadGain?.gain.setTargetAtTime(roadVol, t, 0.08);
+    const roadMult = effSurface === 'gravel' || effSurface === 'dirt' ? 0.2 : effSurface === 'wet_asphalt' ? 0.15 : 0.09;
+    this.roadGain?.gain.setTargetAtTime(active ? Math.min(0.24, (speedMs / 65) * roadMult) : 0, t, 0.08);
 
-    // Wind rush
     this.windGain?.gain.setTargetAtTime(active ? Math.min(0.18, ((speedMs * speedMs) / 7000) * 0.2) : 0, t, 0.1);
 
-    // Rain / storm ambience
-    const rainVol = weather === 'storm' || weather === 'heavy_rain' ? 0.22 : weather === 'rain' ? 0.13 : 0;
-    this.rainGain?.gain.setTargetAtTime(active ? rainVol : rainVol * 0.3, t, 0.3);
+    const rainVol = weather === 'storm' || weather === 'heavy_rain' ? 0.22 : weather === 'rain' ? 0.13 : weather === 'snow' ? 0.04 : 0;
+    this.rainGain?.gain.setTargetAtTime(active ? rainVol : 0, t, 0.25);
+  }
+
+  playBovChirp() {
+    if (!this.ctx || !this.noiseBuffer || !this.sfxGain) return;
+    const t = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 5.5;
+    bp.frequency.setValueAtTime(2400, t);
+    bp.frequency.exponentialRampToValueAtTime(950, t + 0.18);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.12, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+    src.connect(bp).connect(g).connect(this.sfxGain);
+    src.onended = () => { src.disconnect(); bp.disconnect(); g.disconnect(); };
+    src.start(t, 0, 0.22);
+  }
+
+  playProximityCue(closeness01: number) {
+    if (!this.ctx || !this.sfxGain || this.settings.muted) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const cooldown = Math.max(180, 620 - closeness01 * 420);
+    if (now - this.lastProxCueAt < cooldown) return;
+    this.lastProxCueAt = now;
+    this.playTone(580 + closeness01 * 300, 0.055, 'sine', 0.06 + closeness01 * 0.05);
   }
 
   playImpact(power: number) {
     if (!this.ctx || !this.noiseBuffer || !this.sfxGain) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - this.lastImpactAt < 120) return;
+    this.lastImpactAt = now;
     const t = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
@@ -218,6 +274,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(Math.min(1.0, 0.25 + power * 0.75), t);
     g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
     src.connect(lp).connect(g).connect(this.sfxGain);
+    src.onended = () => { src.disconnect(); lp.disconnect(); g.disconnect(); };
     src.start(t, Math.random() * 0.5, 0.4);
   }
 
@@ -233,6 +290,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(0.22, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
     src.connect(bp).connect(g).connect(this.sfxGain);
+    src.onended = () => { src.disconnect(); bp.disconnect(); g.disconnect(); };
     src.start(t, Math.random() * 0.5, 0.15);
   }
 
@@ -247,9 +305,10 @@ export class AudioEngine {
     lp.frequency.exponentialRampToValueAtTime(65, t + 2.4);
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.65, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 2.6);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 2.65);
     src.connect(lp).connect(g).connect(this.ambienceGain);
-    src.start(t, 0, 2.7);
+    src.onended = () => { src.disconnect(); lp.disconnect(); g.disconnect(); };
+    src.start(t, 0, 2.75);
   }
 
   playTone(freq: number, dur = 0.18, type: OscillatorType = 'triangle', vol = 0.22) {
@@ -262,6 +321,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(vol, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
     o.connect(g).connect(this.sfxGain);
+    o.onended = () => { o.disconnect(); g.disconnect(); };
     o.start(t);
     o.stop(t + dur + 0.02);
   }
@@ -315,6 +375,7 @@ export class AudioEngine {
       g.gain.setValueAtTime(0.18, t);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
       o.connect(f).connect(g).connect(this.musicGain);
+      o.onended = () => { o.disconnect(); f.disconnect(); g.disconnect(); };
       o.start(t);
       o.stop(t + 0.38);
     }, 380);
@@ -327,12 +388,27 @@ export class AudioEngine {
     }
     for (const id of this.sfxTimers) clearTimeout(id);
     this.sfxTimers.clear();
-    this.osc.forEach((o) => {
-      try { o.stop(); } catch { /* already stopped */ }
-    });
-    try { this.boostOsc?.stop(); } catch { /* already stopped */ }
+    this.osc.forEach((o) => { try { o.stop(); o.disconnect(); } catch { /* already stopped */ } });
+    this.loopSources.forEach((s) => { try { s.stop(); s.disconnect(); } catch { /* already stopped */ } });
+    try { this.boostOsc?.stop(); this.boostOsc?.disconnect(); } catch { /* already stopped */ }
     this.osc = [];
     this.oscGains = [];
+    this.loopSources = [];
+    this.boostOsc = null;
+    this.boostGain = null;
+    this.engineFilter = null;
+    this.skidGain = null;
+    this.roadGain = null;
+    this.roadFilter = null;
+    this.windGain = null;
+    this.rainGain = null;
+    this.masterGain = null;
+    this.engineGain = null;
+    this.sfxGain = null;
+    this.ambienceGain = null;
+    this.musicGain = null;
+    this.compressor = null;
+    this.noiseBuffer = null;
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

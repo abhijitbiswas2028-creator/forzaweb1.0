@@ -30,6 +30,8 @@ export interface MpSnapshot {
  * - Performs snapshot interpolation between server ticks.
  * - Reports exact disconnected / connecting / connected / error status.
  */
+const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
   private sendTimer: ReturnType<typeof setInterval> | null = null;
@@ -66,11 +68,24 @@ export class MultiplayerClient {
 
   connect(serverUrl: string, room: string, name: string) {
     this.disconnect();
-    this.state.serverUrl = serverUrl.trim();
-    this.state.room = room.trim() || 'akagi-main';
+    const urlStr = serverUrl.trim();
+    this.state.serverUrl = urlStr;
+    this.state.room = room.trim().slice(0, 32) || 'akagi-main';
     this.state.status = 'connecting';
     this.state.error = null;
     this.emit();
+
+    try {
+      const parsedUrl = new URL(urlStr);
+      if (parsedUrl.protocol !== 'ws:' && parsedUrl.protocol !== 'wss:') {
+        throw new Error('Server URL must begin with ws:// or wss://.');
+      }
+    } catch {
+      this.state.status = 'error';
+      this.state.error = 'Invalid WebSocket URL (must start with ws:// or wss://).';
+      this.emit();
+      return;
+    }
 
     if (typeof WebSocket === 'undefined') {
       this.state.status = 'error';
@@ -97,7 +112,7 @@ export class MultiplayerClient {
         this.emit();
 
         this.sendTimer = setInterval(() => {
-          if (this.ws?.readyState !== WebSocket.OPEN) return;
+          if (this.ws?.readyState !== WebSocket.OPEN || this.ws.bufferedAmount > 8192) return;
           const p = this.localPoseProvider();
           this.ws.send(JSON.stringify({ type: 'state', ...p }));
         }, 65);
@@ -121,24 +136,32 @@ export class MultiplayerClient {
           this.emit();
         } else if (msg.type === 'snapshot' && Array.isArray(msg.players)) {
           const seen = new Set<string>();
-          for (const raw of msg.players as MpPlayerState[]) {
-            if (!raw || raw.id === this.state.playerId) continue;
+          for (const raw of msg.players.slice(0, 64) as MpPlayerState[]) {
+            if (!raw || typeof raw.id !== 'string' || raw.id === this.state.playerId) continue;
+            if (![raw.x, raw.y, raw.z, raw.ry].every((n) => typeof n === 'number' && Number.isFinite(n))) continue;
+            const cleanPaint = typeof raw.paint === 'string' && HEX_RE.test(raw.paint) ? raw.paint : null;
             seen.add(raw.id);
-            this.remoteTargets.set(raw.id, raw);
+            this.remoteTargets.set(raw.id, {
+              ...raw,
+              name: String(raw.name ?? 'Driver').slice(0, 24),
+              paint: cleanPaint,
+              speed: Number.isFinite(raw.speed) ? raw.speed : 0,
+            });
           }
           for (const id of [...this.remoteTargets.keys()]) {
             if (!seen.has(id)) this.remoteTargets.delete(id);
           }
           this.emit();
         } else if (msg.type === 'pong') {
-          if (this.lastPingSent > 0) {
-            this.state.pingMs = Math.round(performance.now() - this.lastPingSent);
+          const sent = typeof msg.t === 'number' && Number.isFinite(msg.t) ? msg.t : this.lastPingSent;
+          if (sent > 0) {
+            this.state.pingMs = Math.max(0, Math.round(performance.now() - sent));
             this.emit();
           }
         } else if (msg.type === 'chat' && typeof msg.text === 'string') {
           this.state.messages.push({
-            id: `${Date.now()}_${Math.random()}`,
-            sender: String(msg.sender ?? 'Driver'),
+            id: `${Date.now()}_${this.state.messages.length}_${Math.floor(Math.random() * 1e6)}`,
+            sender: String(msg.sender ?? 'Driver').slice(0, 24),
             text: msg.text.slice(0, 140),
             ts: Date.now(),
           });

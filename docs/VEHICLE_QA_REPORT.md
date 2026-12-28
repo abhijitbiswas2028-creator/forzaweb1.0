@@ -43,3 +43,27 @@ Binary/metadata/physics verification: **PASS** · Real-browser visual inspection
 - Confirmed identical root cause to Milestone 5 (`setRideHeight(0)` wiping `body.position.y = +0.5724` to `0.000`, sinking roof to `+0.571 m` below rear wheels' `+0.729 m`).
 - Note on `svj.glb` source asset: front wheels (`FL`/`FR`) are pre-turned slightly in source mesh (`sz.x = 0.543–0.556 m`, `minY = 0.058 m`) relative to rear (`sz.x = 0.353 m`, `minY = 0.000–0.004 m`), matching `src/assets/thumbs/svj.webp`.
 - Extended `tests/run-tests.mjs` to decode & validate **all 19 main GLBs + all 16 LOD GLBs = 35 vehicle GLBs**. Result: **PASS** (15/15). Real-browser screenshots: **BLOCKED**.
+
+## Milestone 7 — Embedded Tire Assembly Regression (2026-12-28)
+- Identified orange vehicle: **Lamborghini Aventador SVJ**, `svj`, `src/assets/vehicles/svj.glb`.
+- Root cause differs from the previous dropped-body defect: SVJ and Centenario front tire primitives were inside the body mesh, while `wheel_*` pivots were detached separately. The tire geometry therefore followed body suspension instead of its wheel. Shared wheel assembly code now extracts tire primitives, excludes identified stray fragments, aligns baked front yaw, and supplies measured centers/radii to renderer and physics.
+- SVJ FL/FR/RL/RR mounted center (m), radius (m), and corrected tire minY (m):
+
+| Wheel | Center | Radius | Tire minY |
+|---|---|---:|---:|
+| FL | `(0.8447, 0.3291, 1.2320)` | 0.3277 | 0.0014 |
+| FR | `(-0.8533, 0.3338, 1.2520)` | 0.3267 | 0.0071 |
+| RL | `(0.8512, 0.3646, -1.4769)` | 0.3645 | 0.0001 |
+| RR | `(-0.8512, 0.3664, -1.4788)` | 0.3627 | 0.0037 |
+
+- Front tread widths are `0.3188 m` and `0.3190 m`; baked yaw corrections are `16°` and `17°`. All 19 main GLBs and 16 LOD GLBs passed geometry, contact, steering/spin, and suspension regression checks. Real browser visual verification remains **BLOCKED**.
+
+## Milestone 8 — Master Audit & Multi-System Repairs (2026-12-28)
+- **Additional tire/rim extraction & classification fixes** (`src/game/wheelGeometry.ts`, `src/game/vehicle.ts`):
+  - Fixed `DEFAULT_TIRE_RE` typo (`rubber`) and excluded rim/bolt/caliper/disc materials so metallic rims are never flattened to matte rubber; updated `isTireRubberMat()` so `r8`'s `tyre_rin` / `tyre_rin_bolts` are not misclassified as rubber while `Material.002` (`r > 0.305 m`) is measured as the tire.
+  - Added `gt500` (`Tread|SideWall`) and `amggt` (`Material.023` RL tire extracted from `body` via `bodyTireSplits`, fixing `InterleavedBufferAttribute`, signed-int normalization, index bounds, and compact U16/U32 index output). Verified `amggt` rear track symmetry around `bodyCenterX = -0.045 m` (within `0.09 m` / `< 0.040 m` half-diff) with `bodyCenterX`-relative RL mirror fallback when needed, and rotated `body` `dims`.
+  - Balanced per-mesh sampling in `measureWheelAlignYaw()` and added optional `wheelRadius` offset in `computeResidualWheelDropY()`.
+- **Sprung body & ride height architecture** (`src/game/vehicle.ts`): Introduced a `sprungBody` group moving `body`, `steerWheel`, lamps, and decals together in `setRideHeight()`, preserving GLB authored transforms while supporting suspension bounce/roll/pitch cleanly.
+- **540° steering wheel & LOD safety** (`src/game/vehicle.ts`, `src/game/registry.ts`): Updated steering wheel animation to 540° **only** on the 5 vehicles that author a `steer` node (`centenario`, `gt500`, `gtr`, `jeep`, `m3`); added `VEHICLES_WITH_LOD` / `hasVehicleLod()` with safe LOD0 fallback when a vehicle has no `_lod1`/`_lod2` asset (only 8 vehicles ship LODs: `c110`, `c4s`, `c7`, `gt500`, `m3`, `r34`, `svj`, `urus`).
+- **Customization, damage & cockpit framing** (`src/game/vehicle.ts`, `src/game/vehicles.ts`, `src/game/registry.ts`, `src/game/engine.ts`): Restored `clearcoat`/`iridescence` on `applyPaint(null)`, excluded `gtr` `FrontColor` / calipers from `custom.rim`, clamped `dent()` severity with singular guard + `computeVertexNormals()`, linked `aeroDrag` to `downforce`, zeroed EV turbo/intake/exhaust, aligned optimal tire pressure to `32 psi`, cloned `gearRatios`, tuned `c4s`/`stratos` interior `eye` sightlines, and balanced cockpit exposure (`0.96 -> 1.22`) / `cabinLight` (`0.45 -> 1.15`).
+- **Latest verification**: `npx tsc --noEmit` (**0 errors**), `npm test` (**19/19 PASS** covering all 19 main GLBs, 16 LOD GLBs, `svj`, `r8`, `amggt` symmetry & extraction), `npm run build` (**4.60 s**). Real-browser visual inspection remains **BLOCKED**.

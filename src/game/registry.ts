@@ -75,8 +75,11 @@ export interface Custom {
   paint: string | null;
   wheels: string; // 'stock' | 'rim' | donor vehicle id
   rim: string | null;
+  finish?: import('./types').PaintFinish;
+  caliper?: string | null;
+  rideHeight?: number;
 }
-export const defaultCustom = (): Custom => ({ paint: null, wheels: 'stock', rim: null });
+export const defaultCustom = (): Custom => ({ paint: null, wheels: 'stock', rim: null, finish: 'metallic', caliper: null, rideHeight: 0 });
 
 export const WHEEL_OPTIONS = [
   { id: 'stock', name: 'Stock' },

@@ -1,0 +1,18 @@
+<body style="margin:0"><script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+<script type="module">
+import * as T from 'three';import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';import {MeshoptDecoder} from 'three/addons/libs/meshopt_decoder.module.js';import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+const r=new T.WebGLRenderer({antialias:true,alpha:true,preserveDrawingBuffer:true});r.setSize(+(new URLSearchParams(location.search).get("w")||400),+(new URLSearchParams(location.search).get("w")||400)*9/16);document.body.appendChild(r.domElement);
+const s=new T.Scene();if(!location.search.includes('t=1'))s.background=new T.Color(0x8899aa);s.environment=new T.PMREMGenerator(r).fromScene(new RoomEnvironment(),.04).texture;
+const d=new T.DirectionalLight(0xffffff,1.5);d.position.set(3,6,4);s.add(d);
+const L=new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);let cur;
+const cam=new T.PerspectiveCamera(35,16/9,.02,3000);
+window.shot=async(url,view)=>{ if(cur?.url!==url){ if(cur)s.remove(cur.o); const g=await L.loadAsync(url);g.scene.traverse(m=>{if(m.material?.transmission>0){m.material.transmission=0;m.material.transparent=true;m.material.opacity=.3}});cur={url,o:g.scene};s.add(g.scene)}
+ const b=new T.Box3().setFromObject(cur.o),c=b.getCenter(new T.Vector3()),sz=b.getSize(new T.Vector3()),R=sz.length()/2;
+ cam.fov=35;cur.o.traverse(m=>{if(m.name.startsWith('wheel_'))m.rotation.y=0});
+ if(view.type==='q'){cam.position.set(c.x+R*1.8,c.y+R*.9,c.z+R*2.4);cam.lookAt(c)}
+ else if(view.type==='thumb'){cam.fov=28;cam.position.set(c.x+R*2.3,c.y+R*.85,c.z+R*2.5);cam.lookAt(c)}
+ else if(view.type==='side'){cam.position.set(c.x+R*3.3,c.y+R*.2,c.z);cam.lookAt(c)}
+ else if(view.type==='cock'){cam.fov=70;cam.position.set(...view.p);cam.lookAt(view.p[0],view.p[1]-.18,view.p[2]+1)}
+ cam.updateProjectionMatrix();r.render(s,cam);return r.domElement.toDataURL('image/png')};
+window.hideSteer=()=>cur.o.traverse(m=>{if(m.name==='steer')m.visible=false});window.ready=true;
+</script>
